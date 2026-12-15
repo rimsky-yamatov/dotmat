@@ -14,7 +14,12 @@ import (
 	"github.com/rimsky-yamatov/dotmat/internal/sm83"
 )
 
-const untyped = "const" // numeric literal that fits any integer type
+// Types of numeric constants, named after what they can be assigned to.
+const (
+	untyped  = "const"    // 0..127: any integer type
+	byteLit  = "byte"     // 128..255: u8 or u16
+	negative = "negative" // -128..-1: i8 only
+)
 
 type symbol struct {
 	kind  string // "var", "const", "tile", "func"
@@ -51,7 +56,7 @@ func fail(line int, format string, args ...any) {
 
 var builtins = map[string]int{
 	"lcd_on": 0, "lcd_off": 0, "wait_vblank": 0, "load_tile": 2,
-	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "u8": 1, "u16": 1,
+	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "i8": 1, "u8": 1, "u16": 1,
 }
 
 var buttons = map[string]byte{
@@ -163,6 +168,13 @@ func (c *compiler) constant(e *parser.Expr) (int, bool) {
 		}
 		return 0, false
 	}
+	if e.Op == "neg" {
+		v, ok := c.constant(e.Args[0])
+		if ok && v > 128 {
+			fail(e.Line, "constant -%d does not fit in i8", v)
+		}
+		return -v, ok
+	}
 	if len(e.Args) != 2 || e.Op == "call" {
 		return 0, false
 	}
@@ -199,8 +211,8 @@ func (c *compiler) constant(e *parser.Expr) (int, bool) {
 	default:
 		return 0, false
 	}
-	if v < 0 || v > 0xFFFF {
-		fail(e.Line, "constant %d does not fit in u16", v)
+	if v < -128 || v > 0xFFFF {
+		fail(e.Line, "constant %d is out of range", v)
 	}
 	return v, true
 }
@@ -318,7 +330,11 @@ func (c *compiler) stmt(s *parser.Stmt) {
 }
 
 func (c *compiler) assignable(dst, src string, line int) {
-	ok := dst == src || dst != "bool" && src == untyped || dst == "u16" && src == "u8"
+	ok := dst == src ||
+		src == untyped && dst != "bool" ||
+		src == byteLit && (dst == "u8" || dst == "u16") ||
+		src == negative && dst == "i8" ||
+		src == "u8" && dst == "u16"
 	if !ok {
 		if src == "" {
 			src = "no value"
@@ -405,6 +421,10 @@ func (c *compiler) operate(op, typ string, line int) {
 		if swap {
 			a.B(0xE5, 0xD5, 0xE1, 0xD1)
 		}
+		if typ == "i8" && op != "==" && op != "!=" {
+			// Flipping the sign bits turns a signed order into an unsigned one.
+			a.B(0x7D, 0xEE, 0x80, 0x6F, 0x7B, 0xEE, 0x80, 0x5F)
+		}
 		bytewise(0x93, 0x9A)
 		if op == "==" || op == "!=" {
 			a.B(0xB5) // or l
@@ -425,11 +445,15 @@ func (c *compiler) operate(op, typ string, line int) {
 		bytewise(0xAB, 0xAA)
 	case "*":
 		a.Abs(0xCD, "mul")
-	case "/":
-		a.Abs(0xCD, "divmod")
-	case "%":
-		a.Abs(0xCD, "divmod")
-		a.B(0x60, 0x69)
+	case "/", "%":
+		if typ == "i8" {
+			a.Abs(0xCD, "sdivmod")
+		} else {
+			a.Abs(0xCD, "divmod")
+		}
+		if op == "%" {
+			a.B(0x60, 0x69) // the remainder is in BC
+		}
 	case "<<", ">>":
 		start, end := c.label(), c.label()
 		a.B(0x7B, 0xB7)
@@ -437,6 +461,8 @@ func (c *compiler) operate(op, typ string, line int) {
 		a.Label(start)
 		if op == "<<" {
 			a.B(0x29)
+		} else if typ == "i8" {
+			a.B(0xCB, 0x2D) // sra l
 		} else {
 			a.B(0xCB, 0x3C, 0xCB, 0x1D)
 		}
@@ -458,7 +484,7 @@ func (c *compiler) operate(op, typ string, line int) {
 	default:
 		fail(line, "unsupported operator %s", op)
 	}
-	if typ == "u8" {
+	if typ == "u8" || typ == "i8" {
 		a.B(0x26, 0x00) // wrap to 8 bits
 	}
 }
@@ -467,9 +493,17 @@ func (c *compiler) operate(op, typ string, line int) {
 func (c *compiler) expr(e *parser.Expr) string {
 	a := c.asm
 	if v, ok := c.constant(e); ok {
-		a.W(0x21, v)
-		if v > 0xFF {
+		switch {
+		case v < 0:
+			a.W(0x21, v&0xFF)
+			return negative
+		case v > 0xFF:
+			a.W(0x21, v)
 			return "u16"
+		}
+		a.W(0x21, v)
+		if v > 127 {
+			return byteLit
 		}
 		return untyped
 	}
@@ -503,7 +537,7 @@ func (c *compiler) expr(e *parser.Expr) string {
 		if t == "bool" {
 			fail(e.Line, "- needs a number")
 		}
-		if t == untyped {
+		if t == untyped || t == byteLit {
 			t = "u8"
 		}
 		a.B(0x54, 0x5D)
@@ -533,17 +567,37 @@ func (c *compiler) expr(e *parser.Expr) string {
 	if (left == "bool") != (right == "bool") || left == "bool" && !equality || left == "" || right == "" {
 		fail(e.Line, "invalid operands for %s", e.Op)
 	}
-	typ := "u8"
-	if left == "u16" || right == "u16" {
-		typ = "u16"
+	typ := c.common(left, right, e.Line)
+	shift := e.Op == "<<" || e.Op == ">>"
+	if shift && left == "i8" {
+		typ = "i8"
 	}
 	switch e.Op {
 	case "==", "!=", "<", "<=", ">", ">=":
-		c.operate(e.Op, "bool", e.Line)
+		c.operate(e.Op, typ, e.Line)
 		return "bool"
 	}
 	c.operate(e.Op, typ, e.Line)
 	return typ
+}
+
+// common returns the type two numeric operands are combined in.
+func (c *compiler) common(x, y string, line int) string {
+	if x == "bool" {
+		return "bool"
+	}
+	signed := func(t string) bool { return t == "i8" || t == negative }
+	if signed(x) || signed(y) {
+		ok := func(t string) bool { return signed(t) || t == untyped }
+		if !ok(x) || !ok(y) {
+			fail(line, "cannot mix i8 with %s and %s; convert first", x, y)
+		}
+		return "i8"
+	}
+	if x == "u16" || y == "u16" {
+		return "u16"
+	}
+	return "u8"
 }
 
 func (c *compiler) call(e *parser.Expr) string {
@@ -594,12 +648,15 @@ func (c *compiler) builtin(e *parser.Expr) string {
 		}
 	}
 	switch e.Name {
-	case "u8", "u16":
-		if c.expr(e.Args[0]) == "" {
+	case "i8", "u8", "u16":
+		from := c.expr(e.Args[0])
+		if from == "" {
 			fail(e.Line, "nothing to convert")
 		}
-		if e.Name == "u8" {
+		if e.Name != "u16" {
 			a.B(0x26, 0x00)
+		} else if from == "i8" || from == negative {
+			a.B(0x7D, 0x87, 0x9F, 0x67) // sign extend into H
 		}
 		return e.Name
 	case "peek":

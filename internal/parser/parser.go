@@ -89,7 +89,7 @@ func (p *parser) ident() string {
 
 func (p *parser) typeName() string {
 	switch t := p.peek().Text; t {
-	case "u8", "u16", "bool":
+	case "u8", "i8", "u16", "bool":
 		p.next()
 		return t
 	}
