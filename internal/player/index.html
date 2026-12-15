@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dotmat player</title>
+<style>
+body{margin:0;background:#222;color:#ccc;font:14px sans-serif;text-align:center;touch-action:none}
+canvas{width:min(100vw,640px);image-rendering:pixelated;margin-top:8px}
+button{font-size:18px;padding:14px 18px;margin:4px;user-select:none}
+</style>
+<canvas width="160" height="144"></canvas>
+<p id="msg">Arrows / Z = B / X = A / Enter = Start / Shift = Select</p>
+<div></div>
+<script src="binjgb.js"></script>
+<script>
+(async () => {
+  const m = await Binjgb();
+  const rom = new Uint8Array(await (await fetch('game.gb')).arrayBuffer());
+  const ptr = m._malloc(rom.length);
+  new Uint8Array(m.HEAP8.buffer, ptr, rom.length).set(rom);
+  const e = m._emulator_new_simple(ptr, rom.length, 44100, 4096, 0);
+  if (!e) { document.getElementById('msg').textContent = 'Invalid ROM'; return; }
+  const joypad = m._joypad_new();
+  m._emulator_set_default_joypad_callback(e, joypad);
+  const ctx = document.querySelector('canvas').getContext('2d');
+  const image = ctx.createImageData(160, 144);
+  const press = (name, on) => m['_set_joyp_' + name](e, on);
+
+  const keys = {ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right',
+                KeyZ:'B', KeyX:'A', Enter:'start', ShiftLeft:'select', ShiftRight:'select'};
+  for (const [type, on] of [['keydown', true], ['keyup', false]]) {
+    addEventListener(type, ev => {
+      if (keys[ev.code]) { press(keys[ev.code], on); ev.preventDefault(); }
+    });
+  }
+  for (const name of ['left','up','down','right','B','A','select','start']) {
+    const button = document.createElement('button');
+    button.textContent = name;
+    button.onpointerdown = () => press(name, true);
+    button.onpointerup = button.onpointerleave = button.onpointercancel = () => press(name, false);
+    document.querySelector('div').append(button);
+  }
+
+  let last;
+  const frame = now => {
+    const seconds = Math.min((now - (last ?? now)) / 1000, 0.05);
+    last = now;
+    const until = m._emulator_get_ticks_f64(e) + seconds * 4194304;
+    // Bit 4 of the result means the target time was reached.
+    while (!(m._emulator_run_until_f64(e, until) & 4)) {}
+    image.data.set(new Uint8Array(m.HEAP8.buffer, m._get_frame_buffer_ptr(e), 160 * 144 * 4));
+    ctx.putImageData(image, 0, 0);
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+})();
+</script>
