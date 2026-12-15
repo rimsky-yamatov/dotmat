@@ -12,13 +12,14 @@ type Expr struct {
 
 // Stmt is a statement node.
 type Stmt struct {
-	Op     string // "var", "assign", "expr", "if", "while", "break", "continue", "return"
+	Op     string // "var", "assign", "expr", "if", "while", "break", "continue", "return", "asm"
 	Var    *Var
 	Target *Expr
 	Assign string
 	Value  *Expr // also the condition of if/while
 	Body   []*Stmt
 	Else   []*Stmt
+	Asm    []string
 	Line   int
 }
 

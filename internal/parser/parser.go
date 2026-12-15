@@ -210,6 +210,13 @@ func (p *parser) stmt() *Stmt {
 		s.Op = "break"
 	case p.accept("continue"):
 		s.Op = "continue"
+	case p.accept("asm"):
+		s.Op = "asm"
+		p.expect("{")
+		for p.peek().Kind == lexer.String {
+			s.Asm = append(s.Asm, p.next().Text)
+		}
+		p.expect("}")
 	case p.accept("return"):
 		s.Op = "return"
 		// A value must start on the same line as "return".

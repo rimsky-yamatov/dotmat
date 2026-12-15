@@ -330,6 +330,24 @@ func (c *compiler) stmt(s *parser.Stmt) {
 		c.scopes[len(c.scopes)-1][s.Var.Name] = v
 	case "expr":
 		c.expr(s.Value)
+	case "asm":
+		value := func(name string) (int, bool) {
+			sym := c.lookup(name)
+			switch {
+			case sym != nil && sym.kind == "var":
+				return sym.addr, true
+			case sym != nil && sym.kind == "const":
+				return sym.value, true
+			}
+			return 0, false
+		}
+		for _, line := range s.Asm {
+			code, err := sm83.Encode(line, value)
+			if err != nil {
+				fail(s.Line, "%v", err)
+			}
+			a.B(code...)
+		}
 	case "assign":
 		c.assign(s)
 	case "if":
