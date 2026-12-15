@@ -68,7 +68,7 @@ func fail(line int, format string, args ...any) {
 
 var builtins = map[string]int{
 	"lcd_on": 0, "lcd_off": 0, "wait_vblank": 0, "load_tile": 2,
-	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "i8": 1, "u8": 1, "u16": 1,
+	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "tone": 1, "noise": 0, "sound_off": 0, "i8": 1, "u8": 1, "u16": 1,
 }
 
 var buttons = map[string]byte{
@@ -261,13 +261,25 @@ func (c *compiler) constant(e *parser.Expr) (int, bool) {
 	return v, true
 }
 
+// notes are predefined period values for tone; programs may shadow them.
+var notes = map[string]int{
+	"NOTE_C4": 1547, "NOTE_D4": 1602, "NOTE_E4": 1650, "NOTE_F4": 1673,
+	"NOTE_G4": 1714, "NOTE_A4": 1750, "NOTE_B4": 1783, "NOTE_C5": 1798,
+}
+
 func (c *compiler) lookup(name string) *symbol {
 	for i := len(c.scopes) - 1; i >= 0; i-- {
 		if s := c.scopes[i][name]; s != nil {
 			return s
 		}
 	}
-	return c.globals[name]
+	if s := c.globals[name]; s != nil {
+		return s
+	}
+	if v, ok := notes[name]; ok {
+		return &symbol{kind: "const", value: v}
+	}
+	return nil
 }
 
 func (c *compiler) label() string {
@@ -726,6 +738,10 @@ func (c *compiler) builtin(e *parser.Expr) string {
 		}
 	}
 	switch e.Name {
+	case "tone":
+		number(e.Args[0])
+		a.Abs(0xCD, "tone")
+		return ""
 	case "i8", "u8", "u16":
 		from := c.expr(e.Args[0])
 		if from == "" {

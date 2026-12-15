@@ -1,0 +1,19 @@
+// D-pad and A play notes; B makes noise.
+var held: bool
+
+fn main() {
+  lcd_on()
+  loop {
+    wait_vblank()
+    var any: bool = pad.left || pad.up || pad.right || pad.down || pad.a || pad.b
+    if any && !held {
+      if pad.left { tone(NOTE_C4) }
+      if pad.up { tone(NOTE_D4) }
+      if pad.right { tone(NOTE_E4) }
+      if pad.down { tone(NOTE_F4) }
+      if pad.a { tone(NOTE_G4) }
+      if pad.b { noise() }
+    }
+    held = any
+  }
+}
