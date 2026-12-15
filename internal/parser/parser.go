@@ -40,6 +40,17 @@ func Parse(src string) (prog *Program, err error) {
 			prog.Consts = append(prog.Consts, &Const{name, p.expr(0), line})
 		case p.accept("var"):
 			prog.Vars = append(prog.Vars, p.varDecl(line))
+		case p.accept("struct"):
+			s := &Struct{Name: p.ident(), Line: line}
+			p.expect("{")
+			for !p.accept("}") {
+				f := &Var{Line: p.peek().Line, Name: p.ident()}
+				p.expect(":")
+				f.Type = p.typeName()
+				s.Fields = append(s.Fields, f)
+				p.accept(",")
+			}
+			prog.Structs = append(prog.Structs, s)
 		case p.accept("tile"):
 			prog.Tiles = append(prog.Tiles, p.tile(line))
 		case p.accept("fn"):
@@ -107,7 +118,12 @@ func (p *parser) varDecl(line int) *Var {
 		v.Len = p.next().Value
 		p.expect("]")
 	}
-	v.Type = p.typeName()
+	switch p.peek().Text {
+	case "u8", "i8", "u16", "bool":
+		v.Type = p.typeName()
+	default:
+		v.Type = p.ident() // a struct name, checked by the compiler
+	}
 	if p.accept("=") {
 		if v.Len > 0 {
 			p.fail("arrays cannot have an initializer")
@@ -275,6 +291,9 @@ func (p *parser) unary() *Expr {
 		} else if p.accept("[") {
 			e.Op, e.Args = "index", []*Expr{p.expr(0)}
 			p.expect("]")
+		}
+		if e.Op != "call" && p.accept(".") {
+			e.Field = p.ident()
 		}
 	}
 	return e

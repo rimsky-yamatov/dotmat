@@ -2,11 +2,12 @@ package parser
 
 // Expr is an expression node. Op selects the meaning of the other fields.
 type Expr struct {
-	Op   string // "num", "name", "pad", "index", "call", "neg", "!", or a binary operator
-	Name string
-	Num  int
-	Args []*Expr
-	Line int
+	Op    string // "num", "name", "pad", "index", "call", "neg", "!", or a binary operator
+	Field string // set for name.field and name[i].field
+	Name  string
+	Num   int
+	Args  []*Expr
+	Line  int
 }
 
 // Stmt is a statement node.
@@ -49,9 +50,16 @@ type Tile struct {
 	Line int
 }
 
+type Struct struct {
+	Name   string
+	Fields []*Var
+	Line   int
+}
+
 type Program struct {
-	Consts []*Const
-	Vars   []*Var
-	Tiles  []*Tile
-	Funcs  []*Func
+	Structs []*Struct
+	Consts  []*Const
+	Vars    []*Var
+	Tiles   []*Tile
+	Funcs   []*Func
 }

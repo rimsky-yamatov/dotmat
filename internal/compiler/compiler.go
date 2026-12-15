@@ -28,6 +28,17 @@ type symbol struct {
 	len   int
 	value int
 	fn    *function
+	rec   *record
+}
+
+type field struct {
+	typ    string
+	offset int
+}
+
+type record struct {
+	fields map[string]field
+	size   int
 }
 
 type function struct {
@@ -40,6 +51,7 @@ type loop struct{ start, end string }
 
 type compiler struct {
 	asm     *sm83.Asm
+	records map[string]*record
 	globals map[string]*symbol
 	scopes  []map[string]*symbol
 	fn      *function
@@ -78,7 +90,7 @@ func Compile(title, src string) (image []byte, err error) {
 			err = f.error
 		}
 	}()
-	c := &compiler{asm: sm83.New(rom.Start), globals: map[string]*symbol{}, ram: ramStart}
+	c := &compiler{asm: sm83.New(rom.Start), globals: map[string]*symbol{}, records: map[string]*record{}, ram: ramStart}
 	funcs := c.declare(prog)
 
 	c.boot()
@@ -123,6 +135,23 @@ func (c *compiler) declare(prog *parser.Program) []*function {
 		}
 		add(k.Name, &symbol{kind: "const", value: v}, k.Line)
 	}
+	for _, s := range prog.Structs {
+		if c.records[s.Name] != nil {
+			fail(s.Line, "struct %q is already defined", s.Name)
+		}
+		r := &record{fields: map[string]field{}}
+		for _, f := range s.Fields {
+			if _, dup := r.fields[f.Name]; dup {
+				fail(f.Line, "duplicate field %q", f.Name)
+			}
+			r.fields[f.Name] = field{f.Type, r.size}
+			r.size += sizeOf(f.Type)
+		}
+		if r.size == 0 {
+			fail(s.Line, "struct %q is empty", s.Name)
+		}
+		c.records[s.Name] = r
+	}
 	for _, v := range prog.Vars {
 		add(v.Name, c.alloc(v), v.Line)
 	}
@@ -144,12 +173,27 @@ func (c *compiler) declare(prog *parser.Program) []*function {
 	return funcs
 }
 
-func (c *compiler) alloc(v *parser.Var) *symbol {
-	size := 1
-	if v.Type == "u16" {
-		size = 2
+func sizeOf(typ string) int {
+	if typ == "u16" {
+		return 2
 	}
+	return 1
+}
+
+func (c *compiler) alloc(v *parser.Var) *symbol {
 	s := &symbol{kind: "var", typ: v.Type, addr: c.ram, len: v.Len}
+	size := sizeOf(v.Type)
+	switch v.Type {
+	case "u8", "i8", "u16", "bool":
+	default:
+		if s.rec = c.records[v.Type]; s.rec == nil {
+			fail(v.Line, "unknown type %q", v.Type)
+		}
+		if v.Init != nil {
+			fail(v.Line, "structs cannot have an initializer")
+		}
+		size = s.rec.size
+	}
 	c.ram += size * max(v.Len, 1)
 	if c.ram > ramEnd {
 		fail(v.Line, "out of RAM")
@@ -353,8 +397,9 @@ func (c *compiler) store(s *symbol) {
 	}
 }
 
-// address leaves the address of a variable or array element in HL.
-func (c *compiler) address(e *parser.Expr) *symbol {
+// address leaves the address of a variable, element or field in HL and
+// returns the type stored there.
+func (c *compiler) address(e *parser.Expr) string {
 	s := c.lookup(e.Name)
 	if s == nil || s.kind != "var" {
 		fail(e.Line, "%q is not a variable", e.Name)
@@ -362,23 +407,38 @@ func (c *compiler) address(e *parser.Expr) *symbol {
 	if (e.Op == "index") != (s.len > 0) {
 		fail(e.Line, "wrong use of %q: arrays need an index, scalars take none", e.Name)
 	}
-	if e.Op == "index" {
-		i := e.Args[0]
-		if n, ok := c.constant(i); ok && n >= s.len {
-			fail(e.Line, "index %d out of range for %q", n, e.Name)
+	typ, size, offset := s.typ, sizeOf(s.typ), 0
+	if s.rec != nil {
+		f, ok := s.rec.fields[e.Field]
+		if !ok {
+			fail(e.Line, "%q needs a field of struct %s", e.Name, s.typ)
 		}
-		if c.expr(i) == "bool" {
-			fail(e.Line, "index must be a number")
-		}
-		if s.typ == "u16" {
-			c.asm.B(0x29)
-		}
-		c.asm.W(0x11, s.addr)
-		c.asm.B(0x19)
-	} else {
-		c.asm.W(0x21, s.addr)
+		typ, size, offset = f.typ, s.rec.size, f.offset
+	} else if e.Field != "" {
+		fail(e.Line, "%q has no fields", e.Name)
 	}
-	return s
+	if e.Op != "index" {
+		c.asm.W(0x21, s.addr+offset)
+		return typ
+	}
+	i := e.Args[0]
+	if n, ok := c.constant(i); ok && (n < 0 || n >= s.len) {
+		fail(e.Line, "index %d out of range for %q", n, e.Name)
+	}
+	if t := c.expr(i); t == "bool" || t == "i8" || t == "" {
+		fail(e.Line, "index must be an unsigned number")
+	}
+	switch size {
+	case 1:
+	case 2:
+		c.asm.B(0x29) // add hl,hl
+	default:
+		c.asm.W(0x11, size)
+		c.asm.Abs(0xCD, "mul")
+	}
+	c.asm.W(0x11, s.addr+offset)
+	c.asm.B(0x19)
+	return typ
 }
 
 // load replaces the address in HL with the value stored there.
@@ -392,23 +452,23 @@ func (c *compiler) load(typ string) {
 
 func (c *compiler) assign(s *parser.Stmt) {
 	a := c.asm
-	sym := c.address(s.Target)
+	typ := c.address(s.Target)
 	a.B(0xE5) // keep the address
 	if s.Assign == "=" {
-		c.assignable(sym.typ, c.expr(s.Value), s.Line)
+		c.assignable(typ, c.expr(s.Value), s.Line)
 	} else {
-		if sym.typ == "bool" {
+		if typ == "bool" {
 			fail(s.Line, "cannot use %s on bool", s.Assign)
 		}
-		c.load(sym.typ)
+		c.load(typ)
 		a.B(0xE5)
 		t := c.expr(s.Value)
-		c.assignable(sym.typ, t, s.Line)
+		c.assignable(typ, t, s.Line)
 		a.B(0x54, 0x5D, 0xE1)
-		c.operate(strings.TrimSuffix(s.Assign, "="), sym.typ, s.Line)
+		c.operate(strings.TrimSuffix(s.Assign, "="), typ, s.Line)
 	}
 	a.B(0xD1, 0x7D, 0x12) // pop de; ld a,l; ld (de),a
-	if sym.typ == "u16" {
+	if typ == "u16" {
 		a.B(0x13, 0x7C, 0x12)
 	}
 }
@@ -521,9 +581,9 @@ func (c *compiler) expr(e *parser.Expr) string {
 		a.B(0xCB, 0x47+bit*8, 0x28, 0x01, 0x2C) // bit n,a; jr z; inc l
 		return "bool"
 	case "name", "index":
-		s := c.address(e)
-		c.load(s.typ)
-		return s.typ
+		typ := c.address(e)
+		c.load(typ)
+		return typ
 	case "call":
 		return c.call(e)
 	case "!":
