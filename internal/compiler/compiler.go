@@ -1,0 +1,658 @@
+// Package compiler type-checks a Dotmat program and emits SM83 code.
+//
+// Every expression leaves its value in HL. All variables, including locals
+// and parameters, live at fixed WRAM addresses, so recursion is rejected.
+package compiler
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/rimsky-yamatov/dotmat/internal/parser"
+	"github.com/rimsky-yamatov/dotmat/internal/rom"
+	"github.com/rimsky-yamatov/dotmat/internal/sm83"
+)
+
+const untyped = "const" // numeric literal that fits any integer type
+
+type symbol struct {
+	kind  string // "var", "const", "tile", "func"
+	typ   string
+	addr  int
+	len   int
+	value int
+	fn    *function
+}
+
+type function struct {
+	decl   *parser.Func
+	params []*symbol
+	calls  map[string]bool
+}
+
+type loop struct{ start, end string }
+
+type compiler struct {
+	asm     *sm83.Asm
+	globals map[string]*symbol
+	scopes  []map[string]*symbol
+	fn      *function
+	loops   []loop
+	ram     int
+	labels  int
+}
+
+type failure struct{ error }
+
+func fail(line int, format string, args ...any) {
+	panic(failure{fmt.Errorf("line %d: "+format, append([]any{line}, args...)...)})
+}
+
+var builtins = map[string]int{
+	"lcd_on": 0, "lcd_off": 0, "wait_vblank": 0, "load_tile": 2,
+	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "u8": 1, "u16": 1,
+}
+
+var buttons = map[string]byte{
+	"right": 0, "left": 1, "up": 2, "down": 3, "a": 4, "b": 5, "select": 6, "start": 7,
+}
+
+// Compile turns source code into a ROM image.
+func Compile(title, src string) (image []byte, err error) {
+	prog, err := parser.Parse(src)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			f, ok := r.(failure)
+			if !ok {
+				panic(r)
+			}
+			err = f.error
+		}
+	}()
+	c := &compiler{asm: sm83.New(rom.Start), globals: map[string]*symbol{}, ram: ramStart}
+	funcs := c.declare(prog)
+
+	c.boot()
+	for _, v := range prog.Vars {
+		if v.Init != nil {
+			s := c.globals[v.Name]
+			c.assignable(s.typ, c.expr(v.Init), v.Line)
+			c.store(s)
+		}
+	}
+	c.asm.Abs(0xCD, "fn_main")
+	c.asm.Label("halt")
+	c.asm.Rel(0x18, "halt")
+
+	for _, f := range funcs {
+		c.function(f)
+	}
+	checkRecursion(funcs)
+	c.runtime()
+	for _, t := range prog.Tiles {
+		c.asm.Label("tile_" + t.Name)
+		c.asm.B(t.Data[:]...)
+	}
+	if err := c.asm.Link(); err != nil {
+		return nil, err
+	}
+	return rom.Build(title, c.asm.Code)
+}
+
+func (c *compiler) declare(prog *parser.Program) []*function {
+	add := func(name string, s *symbol, line int) {
+		_, builtin := builtins[name]
+		if c.globals[name] != nil || builtin {
+			fail(line, "%q is already defined", name)
+		}
+		c.globals[name] = s
+	}
+	for _, k := range prog.Consts {
+		v, ok := c.constant(k.Value)
+		if !ok {
+			fail(k.Line, "value of %q is not constant", k.Name)
+		}
+		add(k.Name, &symbol{kind: "const", value: v}, k.Line)
+	}
+	for _, v := range prog.Vars {
+		add(v.Name, c.alloc(v), v.Line)
+	}
+	for _, t := range prog.Tiles {
+		add(t.Name, &symbol{kind: "tile"}, t.Line)
+	}
+	var funcs []*function
+	for _, d := range prog.Funcs {
+		f := &function{decl: d, calls: map[string]bool{}}
+		for _, p := range d.Params {
+			f.params = append(f.params, c.alloc(p))
+		}
+		add(d.Name, &symbol{kind: "func", typ: d.Ret, fn: f}, d.Line)
+		funcs = append(funcs, f)
+	}
+	if m := c.globals["main"]; m == nil || m.kind != "func" || len(m.fn.params) > 0 || m.typ != "" {
+		fail(1, "fn main() is required")
+	}
+	return funcs
+}
+
+func (c *compiler) alloc(v *parser.Var) *symbol {
+	size := 1
+	if v.Type == "u16" {
+		size = 2
+	}
+	s := &symbol{kind: "var", typ: v.Type, addr: c.ram, len: v.Len}
+	c.ram += size * max(v.Len, 1)
+	if c.ram > ramEnd {
+		fail(v.Line, "out of RAM")
+	}
+	return s
+}
+
+// constant evaluates an expression at compile time.
+func (c *compiler) constant(e *parser.Expr) (int, bool) {
+	switch e.Op {
+	case "num":
+		return e.Num, true
+	case "name":
+		if s := c.lookup(e.Name); s != nil && s.kind == "const" {
+			return s.value, true
+		}
+		return 0, false
+	}
+	if len(e.Args) != 2 || e.Op == "call" {
+		return 0, false
+	}
+	x, ok := c.constant(e.Args[0])
+	y, ok2 := c.constant(e.Args[1])
+	if !ok || !ok2 {
+		return 0, false
+	}
+	var v int
+	switch e.Op {
+	case "+":
+		v = x + y
+	case "-":
+		v = x - y
+	case "*":
+		v = x * y
+	case "/", "%":
+		if y == 0 {
+			fail(e.Line, "division by zero")
+		}
+		if v = x / y; e.Op == "%" {
+			v = x % y
+		}
+	case "&":
+		v = x & y
+	case "|":
+		v = x | y
+	case "^":
+		v = x ^ y
+	case "<<":
+		v = x << min(y, 16)
+	case ">>":
+		v = x >> min(y, 16)
+	default:
+		return 0, false
+	}
+	if v < 0 || v > 0xFFFF {
+		fail(e.Line, "constant %d does not fit in u16", v)
+	}
+	return v, true
+}
+
+func (c *compiler) lookup(name string) *symbol {
+	for i := len(c.scopes) - 1; i >= 0; i-- {
+		if s := c.scopes[i][name]; s != nil {
+			return s
+		}
+	}
+	return c.globals[name]
+}
+
+func (c *compiler) label() string {
+	c.labels++
+	return fmt.Sprintf("L%d", c.labels)
+}
+
+func (c *compiler) function(f *function) {
+	c.fn = f
+	scope := map[string]*symbol{}
+	for i, p := range f.decl.Params {
+		scope[p.Name] = f.params[i]
+	}
+	c.scopes = []map[string]*symbol{scope}
+	c.asm.Label("fn_" + f.decl.Name)
+	c.block(f.decl.Body)
+	if f.decl.Ret != "" && !returns(f.decl.Body) {
+		fail(f.decl.Line, "%q must end with return", f.decl.Name)
+	}
+	c.asm.B(0xC9)
+	c.scopes = nil
+}
+
+func returns(body []*parser.Stmt) bool {
+	if len(body) == 0 {
+		return false
+	}
+	s := body[len(body)-1]
+	return s.Op == "return" || s.Op == "if" && returns(s.Body) && returns(s.Else)
+}
+
+func (c *compiler) block(body []*parser.Stmt) {
+	c.scopes = append(c.scopes, map[string]*symbol{})
+	for _, s := range body {
+		c.stmt(s)
+	}
+	c.scopes = c.scopes[:len(c.scopes)-1]
+}
+
+// jumpIfFalse evaluates a condition and jumps when it is false.
+func (c *compiler) jumpIfFalse(e *parser.Expr, label string) {
+	if t := c.expr(e); t != "bool" {
+		fail(e.Line, "condition must be bool, not %s", t)
+	}
+	c.asm.B(0x7D, 0xB7) // ld a,l; or a
+	c.asm.Abs(0xCA, label)
+}
+
+func (c *compiler) stmt(s *parser.Stmt) {
+	a := c.asm
+	switch s.Op {
+	case "var":
+		v := c.alloc(s.Var)
+		if s.Var.Init != nil {
+			c.assignable(v.typ, c.expr(s.Var.Init), s.Line)
+			c.store(v)
+		} else {
+			c.fill(v.addr, c.ram-v.addr)
+		}
+		c.scopes[len(c.scopes)-1][s.Var.Name] = v
+	case "expr":
+		c.expr(s.Value)
+	case "assign":
+		c.assign(s)
+	case "if":
+		other, end := c.label(), c.label()
+		c.jumpIfFalse(s.Value, other)
+		c.block(s.Body)
+		a.Abs(0xC3, end)
+		a.Label(other)
+		c.block(s.Else)
+		a.Label(end)
+	case "while":
+		l := loop{c.label(), c.label()}
+		a.Label(l.start)
+		if s.Value != nil {
+			c.jumpIfFalse(s.Value, l.end)
+		}
+		c.loops = append(c.loops, l)
+		c.block(s.Body)
+		c.loops = c.loops[:len(c.loops)-1]
+		a.Abs(0xC3, l.start)
+		a.Label(l.end)
+	case "break", "continue":
+		if len(c.loops) == 0 {
+			fail(s.Line, "%s outside of a loop", s.Op)
+		}
+		l := c.loops[len(c.loops)-1]
+		if s.Op == "break" {
+			a.Abs(0xC3, l.end)
+		} else {
+			a.Abs(0xC3, l.start)
+		}
+	case "return":
+		ret := c.fn.decl.Ret
+		if (ret == "") != (s.Value == nil) {
+			fail(s.Line, "return does not match the function type")
+		}
+		if s.Value != nil {
+			c.assignable(ret, c.expr(s.Value), s.Line)
+		}
+		a.B(0xC9)
+	}
+}
+
+func (c *compiler) assignable(dst, src string, line int) {
+	ok := dst == src || dst != "bool" && src == untyped || dst == "u16" && src == "u8"
+	if !ok {
+		if src == "" {
+			src = "no value"
+		}
+		fail(line, "cannot use %s as %s", src, dst)
+	}
+}
+
+// store writes HL to a scalar variable.
+func (c *compiler) store(s *symbol) {
+	c.asm.B(0x7D)
+	c.asm.W(0xEA, s.addr)
+	if s.typ == "u16" {
+		c.asm.B(0x7C)
+		c.asm.W(0xEA, s.addr+1)
+	}
+}
+
+// address leaves the address of a variable or array element in HL.
+func (c *compiler) address(e *parser.Expr) *symbol {
+	s := c.lookup(e.Name)
+	if s == nil || s.kind != "var" {
+		fail(e.Line, "%q is not a variable", e.Name)
+	}
+	if (e.Op == "index") != (s.len > 0) {
+		fail(e.Line, "wrong use of %q: arrays need an index, scalars take none", e.Name)
+	}
+	if e.Op == "index" {
+		i := e.Args[0]
+		if n, ok := c.constant(i); ok && n >= s.len {
+			fail(e.Line, "index %d out of range for %q", n, e.Name)
+		}
+		if c.expr(i) == "bool" {
+			fail(e.Line, "index must be a number")
+		}
+		if s.typ == "u16" {
+			c.asm.B(0x29)
+		}
+		c.asm.W(0x11, s.addr)
+		c.asm.B(0x19)
+	} else {
+		c.asm.W(0x21, s.addr)
+	}
+	return s
+}
+
+// load replaces the address in HL with the value stored there.
+func (c *compiler) load(typ string) {
+	if typ == "u16" {
+		c.asm.B(0x2A, 0x66, 0x6F)
+	} else {
+		c.asm.B(0x6E, 0x26, 0x00)
+	}
+}
+
+func (c *compiler) assign(s *parser.Stmt) {
+	a := c.asm
+	sym := c.address(s.Target)
+	a.B(0xE5) // keep the address
+	if s.Assign == "=" {
+		c.assignable(sym.typ, c.expr(s.Value), s.Line)
+	} else {
+		if sym.typ == "bool" {
+			fail(s.Line, "cannot use %s on bool", s.Assign)
+		}
+		c.load(sym.typ)
+		a.B(0xE5)
+		t := c.expr(s.Value)
+		c.assignable(sym.typ, t, s.Line)
+		a.B(0x54, 0x5D, 0xE1)
+		c.operate(strings.TrimSuffix(s.Assign, "="), sym.typ, s.Line)
+	}
+	a.B(0xD1, 0x7D, 0x12) // pop de; ld a,l; ld (de),a
+	if sym.typ == "u16" {
+		a.B(0x13, 0x7C, 0x12)
+	}
+}
+
+// operate combines HL (left) and DE (right) into HL.
+func (c *compiler) operate(op, typ string, line int) {
+	a := c.asm
+	bytewise := func(x, y byte) { a.B(0x7D, x, 0x6F, 0x7C, y, 0x67) }
+	compare := func(swap bool, jr byte) {
+		if swap {
+			a.B(0xE5, 0xD5, 0xE1, 0xD1)
+		}
+		bytewise(0x93, 0x9A)
+		if op == "==" || op == "!=" {
+			a.B(0xB5) // or l
+		}
+		a.W(0x21, 0)
+		a.B(jr, 0x01, 0x2C)
+	}
+	switch op {
+	case "+":
+		a.B(0x19)
+	case "-":
+		bytewise(0x93, 0x9A)
+	case "&":
+		bytewise(0xA3, 0xA2)
+	case "|":
+		bytewise(0xB3, 0xB2)
+	case "^":
+		bytewise(0xAB, 0xAA)
+	case "*":
+		a.Abs(0xCD, "mul")
+	case "/":
+		a.Abs(0xCD, "divmod")
+	case "%":
+		a.Abs(0xCD, "divmod")
+		a.B(0x60, 0x69)
+	case "<<", ">>":
+		start, end := c.label(), c.label()
+		a.B(0x7B, 0xB7)
+		a.Rel(0x28, end)
+		a.Label(start)
+		if op == "<<" {
+			a.B(0x29)
+		} else {
+			a.B(0xCB, 0x3C, 0xCB, 0x1D)
+		}
+		a.B(0x3D)
+		a.Rel(0x20, start)
+		a.Label(end)
+	case "==":
+		compare(false, 0x20)
+	case "!=":
+		compare(false, 0x28)
+	case "<":
+		compare(false, 0x30)
+	case ">=":
+		compare(false, 0x38)
+	case ">":
+		compare(true, 0x30)
+	case "<=":
+		compare(true, 0x38)
+	default:
+		fail(line, "unsupported operator %s", op)
+	}
+	if typ == "u8" {
+		a.B(0x26, 0x00) // wrap to 8 bits
+	}
+}
+
+// expr emits code for an expression and returns its type.
+func (c *compiler) expr(e *parser.Expr) string {
+	a := c.asm
+	if v, ok := c.constant(e); ok {
+		a.W(0x21, v)
+		if v > 0xFF {
+			return "u16"
+		}
+		return untyped
+	}
+	switch e.Op {
+	case "bool":
+		a.W(0x21, e.Num)
+		return "bool"
+	case "pad":
+		bit, ok := buttons[e.Name]
+		if !ok {
+			fail(e.Line, "unknown button pad.%s", e.Name)
+		}
+		a.W(0xFA, padState)
+		a.W(0x21, 0)
+		a.B(0xCB, 0x47+bit*8, 0x28, 0x01, 0x2C) // bit n,a; jr z; inc l
+		return "bool"
+	case "name", "index":
+		s := c.address(e)
+		c.load(s.typ)
+		return s.typ
+	case "call":
+		return c.call(e)
+	case "!":
+		if c.expr(e.Args[0]) != "bool" {
+			fail(e.Line, "! needs a bool")
+		}
+		a.B(0x7D, 0xEE, 0x01, 0x6F)
+		return "bool"
+	case "neg":
+		t := c.expr(e.Args[0])
+		if t == "bool" {
+			fail(e.Line, "- needs a number")
+		}
+		if t == untyped {
+			t = "u8"
+		}
+		a.B(0x54, 0x5D)
+		a.W(0x21, 0)
+		c.operate("-", t, e.Line)
+		return t
+	case "&&", "||":
+		end := c.label()
+		left := c.expr(e.Args[0])
+		a.B(0x7D, 0xB7)
+		if e.Op == "&&" {
+			a.Abs(0xCA, end)
+		} else {
+			a.Abs(0xC2, end)
+		}
+		if left != "bool" || c.expr(e.Args[1]) != "bool" {
+			fail(e.Line, "%s needs bools", e.Op)
+		}
+		a.Label(end)
+		return "bool"
+	}
+	left := c.expr(e.Args[0])
+	a.B(0xE5)
+	right := c.expr(e.Args[1])
+	a.B(0x54, 0x5D, 0xE1)
+	equality := e.Op == "==" || e.Op == "!="
+	if (left == "bool") != (right == "bool") || left == "bool" && !equality || left == "" || right == "" {
+		fail(e.Line, "invalid operands for %s", e.Op)
+	}
+	typ := "u8"
+	if left == "u16" || right == "u16" {
+		typ = "u16"
+	}
+	switch e.Op {
+	case "==", "!=", "<", "<=", ">", ">=":
+		c.operate(e.Op, "bool", e.Line)
+		return "bool"
+	}
+	c.operate(e.Op, typ, e.Line)
+	return typ
+}
+
+func (c *compiler) call(e *parser.Expr) string {
+	a := c.asm
+	if n, ok := builtins[e.Name]; ok {
+		if len(e.Args) != n {
+			fail(e.Line, "%s takes %d arguments", e.Name, n)
+		}
+		return c.builtin(e)
+	}
+	s := c.lookup(e.Name)
+	if s == nil || s.kind != "func" {
+		fail(e.Line, "%q is not a function", e.Name)
+	}
+	f := s.fn
+	if len(e.Args) != len(f.params) {
+		fail(e.Line, "%s takes %d arguments", e.Name, len(f.params))
+	}
+	// Push everything first so nested calls cannot overwrite parameters.
+	for i, arg := range e.Args {
+		c.assignable(f.params[i].typ, c.expr(arg), e.Line)
+		a.B(0xE5)
+	}
+	for i := len(e.Args) - 1; i >= 0; i-- {
+		a.B(0xE1)
+		c.store(f.params[i])
+	}
+	c.fn.calls[e.Name] = true
+	a.Abs(0xCD, "fn_"+e.Name)
+	return s.typ
+}
+
+func (c *compiler) builtin(e *parser.Expr) string {
+	a := c.asm
+	number := func(arg *parser.Expr) {
+		if t := c.expr(arg); t == "bool" || t == "" {
+			fail(arg.Line, "%s needs a number", e.Name)
+		}
+	}
+	numbers := func(args []*parser.Expr) {
+		for _, arg := range args {
+			number(arg)
+			a.B(0xE5)
+		}
+		for i := len(args) - 1; i >= 0; i-- {
+			a.B(0xE1, 0x7D)
+			a.W(0xEA, arg0+i)
+		}
+	}
+	switch e.Name {
+	case "u8", "u16":
+		if c.expr(e.Args[0]) == "" {
+			fail(e.Line, "nothing to convert")
+		}
+		if e.Name == "u8" {
+			a.B(0x26, 0x00)
+		}
+		return e.Name
+	case "peek":
+		number(e.Args[0])
+		c.load("u8")
+		return "u8"
+	case "poke":
+		number(e.Args[0])
+		a.B(0xE5)
+		number(e.Args[1])
+		a.B(0xD1, 0x7D, 0x12)
+		return ""
+	case "load_tile":
+		t := c.lookup(e.Args[1].Name)
+		if e.Args[1].Op != "name" || t == nil || t.kind != "tile" {
+			fail(e.Line, "load_tile needs a tile name")
+		}
+		numbers(e.Args[:1])
+		a.Abs(0x11, "tile_"+e.Args[1].Name)
+	default:
+		numbers(e.Args)
+	}
+	a.Abs(0xCD, e.Name)
+	return ""
+}
+
+func checkRecursion(funcs []*function) {
+	byName := map[string]*function{}
+	for _, f := range funcs {
+		byName[f.decl.Name] = f
+	}
+	state := map[string]int{} // 1 = on the current path, 2 = done
+	var visit func(f *function)
+	visit = func(f *function) {
+		name := f.decl.Name
+		if state[name] == 1 {
+			fail(f.decl.Line, "recursion is not supported (%q)", name)
+		}
+		if state[name] == 2 {
+			return
+		}
+		state[name] = 1
+		var next []string
+		for n := range f.calls {
+			next = append(next, n)
+		}
+		sort.Strings(next)
+		for _, n := range next {
+			visit(byName[n])
+		}
+		state[name] = 2
+	}
+	for _, f := range funcs {
+		visit(f)
+	}
+}
