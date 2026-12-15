@@ -1,0 +1,27 @@
+// Move the ball with the D-pad.
+tile ball {
+  "..3333.."
+  ".322223."
+  "32111223"
+  "32111223"
+  "32222223"
+  "32222223"
+  ".322223."
+  "..3333.."
+}
+
+var x: u8 = 76
+var y: u8 = 68
+
+fn main() {
+  load_tile(1, ball)
+  lcd_on()
+  loop {
+    wait_vblank()
+    if pad.right { x += 1 }
+    if pad.left { x -= 1 }
+    if pad.up { y -= 1 }
+    if pad.down { y += 1 }
+    sprite(0, x, y, 1)
+  }
+}
