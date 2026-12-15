@@ -1,0 +1,41 @@
+// Several balls bouncing around the screen.
+const N = 5
+
+tile dot {
+  "..3333.." ".333333." "33333333" "33333333"
+  "33333333" "33333333" ".333333." "..3333.."
+}
+
+var x: [5]u8
+var y: [5]u8
+var right: [5]bool
+var down: [5]bool
+
+fn step(i: u8) {
+  if right[i] { x[i] += 1 } else { x[i] -= 1 }
+  if down[i] { y[i] += 1 } else { y[i] -= 1 }
+  if x[i] == 0 || x[i] == 152 { right[i] = !right[i] }
+  if y[i] == 0 || y[i] == 136 { down[i] = !down[i] }
+  sprite(i, x[i], y[i], 1)
+}
+
+fn main() {
+  load_tile(1, dot)
+  var i: u8 = 0
+  while i < N {
+    x[i] = 10 + i * 27
+    y[i] = 20 + i * 19
+    right[i] = i % 2 == 0
+    down[i] = true
+    i += 1
+  }
+  lcd_on()
+  loop {
+    wait_vblank()
+    i = 0
+    while i < N {
+      step(i)
+      i += 1
+    }
+  }
+}

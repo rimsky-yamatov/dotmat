@@ -1,0 +1,34 @@
+// Fills the background with a checkerboard and counts A presses.
+tile dark {
+  "33333333" "33333333" "33333333" "33333333"
+  "33333333" "33333333" "33333333" "33333333"
+}
+
+fn draw() {
+  var y: u8 = 0
+  while y < 18 {
+    var x: u8 = 0
+    while x < 20 {
+      set_bg(x, y, (x + y) % 2)
+      x += 1
+    }
+    y += 1
+  }
+}
+
+var count: u8 = 0
+var held: bool
+
+fn main() {
+  load_tile(1, dark)
+  draw()
+  lcd_on()
+  loop {
+    wait_vblank()
+    if pad.a && !held {
+      count = (count + 1) % 20
+      set_bg(count, 0, 1)
+    }
+    held = pad.a
+  }
+}
