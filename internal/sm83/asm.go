@@ -40,6 +40,9 @@ func (a *Asm) Rel(op byte, label string) {
 	a.B(op, 0)
 }
 
+// Bank returns a second assembler placed at origin that shares a's labels.
+func (a *Asm) Bank(origin int) *Asm { return &Asm{Origin: origin, labels: a.labels} }
+
 // Link resolves all label references.
 func (a *Asm) Link() error {
 	for _, f := range a.fixups {

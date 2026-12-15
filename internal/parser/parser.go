@@ -53,6 +53,15 @@ func Parse(src string) (prog *Program, err error) {
 			prog.Structs = append(prog.Structs, s)
 		case p.accept("tile"):
 			prog.Tiles = append(prog.Tiles, p.tile(line))
+		case p.accept("bank"):
+			n := p.next()
+			if n.Kind != lexer.Number || n.Value < 1 || n.Value > 31 {
+				p.fail("bank must be a number from 1 to 31")
+			}
+			p.expect("fn")
+			f := p.function(line)
+			f.Bank = n.Value
+			prog.Funcs = append(prog.Funcs, f)
 		case p.accept("fn"):
 			prog.Funcs = append(prog.Funcs, p.function(line))
 		default:

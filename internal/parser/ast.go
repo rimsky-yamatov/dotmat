@@ -36,6 +36,7 @@ type Func struct {
 	Params []*Var
 	Ret    string
 	Body   []*Stmt
+	Bank   int // 0 is the fixed bank
 	Line   int
 }
 

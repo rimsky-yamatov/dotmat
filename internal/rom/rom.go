@@ -19,12 +19,28 @@ var logo = []byte{
 	0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
 }
 
+const (
+	BankSize = 0x4000
+	MaxBank  = 31 // the most MBC1 reaches without extra mode switching
+)
+
 // Build places code at Start and fills in the header and checksums.
-func Build(title string, code []byte) ([]byte, error) {
-	if len(code) > Size-Start {
-		return nil, fmt.Errorf("program is %d bytes, the limit is %d", len(code), Size-Start)
+// With banks, banks[i] goes to ROM bank i+1 and the cartridge uses MBC1.
+func Build(title string, code []byte, banks ...[]byte) ([]byte, error) {
+	size, limit := Size, Size-Start
+	if len(banks) > 0 {
+		limit = BankSize - Start
+		for size < (len(banks)+1)*BankSize {
+			size *= 2
+		}
 	}
-	r := make([]byte, Size)
+	if len(code) > limit {
+		return nil, fmt.Errorf("bank 0 code is %d bytes, the limit is %d", len(code), limit)
+	}
+	if len(banks) > MaxBank {
+		return nil, fmt.Errorf("at most %d banks", MaxBank)
+	}
+	r := make([]byte, size)
 	copy(r[0x100:], []byte{0x00, 0xC3, Start & 0xFF, Start >> 8}) // nop; jp Start
 	copy(r[0x104:], logo)
 	t := []byte(strings.ToUpper(title))
@@ -32,8 +48,20 @@ func Build(title string, code []byte) ([]byte, error) {
 		t = t[:15]
 	}
 	copy(r[0x134:], t)
+	if len(banks) > 0 {
+		r[0x147] = 0x01 // MBC1
+		for n := Size; n < size; n *= 2 {
+			r[0x148]++
+		}
+	}
 	r[0x14A] = 1 // sold outside Japan
 	copy(r[Start:], code)
+	for i, b := range banks {
+		if len(b) > BankSize {
+			return nil, fmt.Errorf("bank %d is %d bytes, the limit is %d", i+1, len(b), BankSize)
+		}
+		copy(r[(i+1)*BankSize:], b)
+	}
 	var h byte
 	for _, b := range r[0x134:0x14D] {
 		h = h - b - 1

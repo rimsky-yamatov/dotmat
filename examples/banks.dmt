@@ -1,0 +1,24 @@
+// Functions in other ROM banks make the cartridge grow past 32 KiB (MBC1).
+tile dot {
+  "33333333" "33333333" "33333333" "33333333"
+  "33333333" "33333333" "33333333" "33333333"
+}
+
+bank 2 fn double(v: u8): u8 {
+  return v * 2
+}
+
+bank 1 fn place(x: u8) {
+  set_bg(double(x), 8, 1)
+}
+
+fn main() {
+  load_tile(1, dot)
+  var i: u8 = 0
+  while i < 10 {
+    place(i)
+    i += 1
+  }
+  lcd_on()
+  loop { wait_vblank() }
+}

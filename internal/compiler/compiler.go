@@ -105,8 +105,20 @@ func Compile(title, src string) (image []byte, err error) {
 	c.asm.Label("halt")
 	c.asm.Rel(0x18, "halt")
 
+	var banks []*sm83.Asm
+	home := c.asm
 	for _, f := range funcs {
+		if n := f.decl.Bank; n > 0 {
+			for len(banks) < n {
+				banks = append(banks, home.Bank(rom.BankSize))
+			}
+			c.asm = banks[n-1]
+		}
 		c.function(f)
+		c.asm = home
+		if f.decl.Bank > 0 {
+			c.farStub(f.decl)
+		}
 	}
 	checkRecursion(funcs)
 	c.runtime()
@@ -117,7 +129,14 @@ func Compile(title, src string) (image []byte, err error) {
 	if err := c.asm.Link(); err != nil {
 		return nil, err
 	}
-	return rom.Build(title, c.asm.Code)
+	var code [][]byte
+	for _, b := range banks {
+		if err := b.Link(); err != nil {
+			return nil, err
+		}
+		code = append(code, b.Code)
+	}
+	return rom.Build(title, c.asm.Code, code...)
 }
 
 func (c *compiler) declare(prog *parser.Program) []*function {
@@ -167,8 +186,8 @@ func (c *compiler) declare(prog *parser.Program) []*function {
 		add(d.Name, &symbol{kind: "func", typ: d.Ret, fn: f}, d.Line)
 		funcs = append(funcs, f)
 	}
-	if m := c.globals["main"]; m == nil || m.kind != "func" || len(m.fn.params) > 0 || m.typ != "" {
-		fail(1, "fn main() is required")
+	if m := c.globals["main"]; m == nil || m.kind != "func" || len(m.fn.params) > 0 || m.typ != "" || m.fn.decl.Bank != 0 {
+		fail(1, "fn main() is required (outside any bank)")
 	}
 	return funcs
 }
@@ -294,13 +313,35 @@ func (c *compiler) function(f *function) {
 		scope[p.Name] = f.params[i]
 	}
 	c.scopes = []map[string]*symbol{scope}
-	c.asm.Label("fn_" + f.decl.Name)
+	if f.decl.Bank > 0 {
+		c.asm.Label("body_" + f.decl.Name)
+	} else {
+		c.asm.Label("fn_" + f.decl.Name)
+	}
 	c.block(f.decl.Body)
 	if f.decl.Ret != "" && !returns(f.decl.Body) {
 		fail(f.decl.Line, "%q must end with return", f.decl.Name)
 	}
 	c.asm.B(0xC9)
 	c.scopes = nil
+}
+
+// farStub lives in bank 0: it maps the function's bank, calls it and maps the
+// caller's bank back. HL, the return value, is left alone.
+func (c *compiler) farStub(f *parser.Func) {
+	a := c.asm
+	switchTo := func() {
+		a.W(0xEA, curBank)
+		a.W(0xEA, 0x2000) // MBC1 bank register
+	}
+	a.Label("fn_" + f.Name)
+	a.W(0xFA, curBank)
+	a.B(0xF5, 0x3E, byte(f.Bank)) // push af; ld a,bank
+	switchTo()
+	a.Abs(0xCD, "body_"+f.Name)
+	a.B(0xF1) // pop af
+	switchTo()
+	a.B(0xC9)
 }
 
 func returns(body []*parser.Stmt) bool {
