@@ -406,12 +406,47 @@ func (c *compiler) stmt(s *parser.Stmt) {
 			}
 			return 0, false
 		}
+		// Labels are local to one asm block.
+		prefix := c.label() + "."
+		defined, used := map[string]bool{}, []string{}
 		for _, line := range s.Asm {
+			if name, ok := strings.CutSuffix(strings.TrimSpace(line), ":"); ok {
+				if defined[name] {
+					fail(s.Line, "label %q is defined twice", name)
+				}
+				defined[name] = true
+				a.Label(prefix + name)
+				continue
+			}
+			op, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
+			if op = strings.ToLower(op); op == "jr" || op == "jp" {
+				cond, target, ok := strings.Cut(strings.ReplaceAll(rest, " ", ""), ",")
+				if !ok {
+					cond, target = "", cond
+				}
+				codes := map[string][2]byte{"": {0x18, 0xC3}, "nz": {0x20, 0xC2}, "z": {0x28, 0xCA}, "nc": {0x30, 0xD2}, "c": {0x38, 0xDA}}
+				code, ok := codes[strings.ToLower(cond)]
+				if !ok || target == "" {
+					fail(s.Line, "unsupported instruction %q", line)
+				}
+				used = append(used, target)
+				if op == "jr" {
+					a.Rel(code[0], prefix+target)
+				} else {
+					a.Abs(code[1], prefix+target)
+				}
+				continue
+			}
 			code, err := sm83.Encode(line, value)
 			if err != nil {
 				fail(s.Line, "%v", err)
 			}
 			a.B(code...)
+		}
+		for _, name := range used {
+			if !defined[name] {
+				fail(s.Line, "undefined label %q", name)
+			}
 		}
 	case "assign":
 		c.assign(s)
