@@ -35,6 +35,7 @@ type symbol struct {
 type field struct {
 	typ    string
 	offset int
+	len    int
 }
 
 type record struct {
@@ -46,6 +47,7 @@ type function struct {
 	decl   *parser.Func
 	params []*symbol
 	calls  map[string]bool
+	result *symbol // buffer for a struct return value
 }
 
 type loop struct{ start, end string }
@@ -192,17 +194,20 @@ func (c *compiler) declare(prog *parser.Program) []*function {
 			if _, dup := r.fields[f.Name]; dup {
 				fail(f.Line, "duplicate field %q", f.Name)
 			}
-			r.fields[f.Name] = field{f.Type, r.size}
+			r.fields[f.Name] = field{f.Type, r.size, f.Len}
 			switch f.Type {
 			case "u8", "i8", "u16", "bool":
-				r.size += sizeOf(f.Type)
+				r.size += sizeOf(f.Type) * max(f.Len, 1)
 			default:
+				if f.Len > 0 {
+					fail(f.Line, "array fields must have a basic type")
+				}
 				inner := c.records[f.Type] // must be declared earlier
 				if inner == nil {
 					fail(f.Line, "unknown type %q", f.Type)
 				}
 				for name, x := range inner.fields {
-					r.fields[f.Name+"."+name] = field{x.typ, r.size + x.offset}
+					r.fields[f.Name+"."+name] = field{x.typ, r.size + x.offset, x.len}
 				}
 				r.size += inner.size
 			}
@@ -227,6 +232,11 @@ func (c *compiler) declare(prog *parser.Program) []*function {
 		f := &function{decl: d, calls: map[string]bool{}}
 		for _, p := range d.Params {
 			f.params = append(f.params, c.alloc(p))
+		}
+		switch d.Ret {
+		case "", "u8", "i8", "u16", "bool":
+		default:
+			f.result = c.alloc(&parser.Var{Name: d.Name, Type: d.Ret, Line: d.Line})
 		}
 		add(d.Name, &symbol{kind: "func", typ: d.Ret, fn: f}, d.Line)
 		funcs = append(funcs, f)
@@ -559,7 +569,11 @@ func (c *compiler) stmt(s *parser.Stmt) {
 		if (ret == "") != (s.Value == nil) {
 			fail(s.Line, "return does not match the function type")
 		}
-		if s.Value != nil {
+		if r := c.fn.result; r != nil {
+			c.structValue(s.Value, ret)
+			a.W(0x11, r.addr)
+			c.copyBytes(r.rec.size)
+		} else if s.Value != nil {
 			c.assignable(ret, c.expr(s.Value), s.Line)
 		}
 		a.B(0xC9)
@@ -601,6 +615,7 @@ func (c *compiler) address(e *parser.Expr) string {
 		fail(e.Line, "wrong use of %q: arrays need an index, scalars take none", e.Name)
 	}
 	typ, size, offset := s.typ, sizeOf(s.typ), 0
+	var member field
 	if s.rec != nil {
 		size = s.rec.size
 		if e.Field != "" {
@@ -608,18 +623,33 @@ func (c *compiler) address(e *parser.Expr) string {
 			if !ok {
 				fail(e.Line, "struct %s has no field %q", s.typ, e.Field)
 			}
-			typ, offset = f.typ, f.offset
+			typ, offset, member = f.typ, f.offset, f
 		}
 	} else if e.Field != "" {
 		fail(e.Line, "%q has no fields", e.Name)
 	}
+	if (e.Sub != nil) != (member.len > 0) {
+		fail(e.Line, "only array fields are indexed, and they must be")
+	}
 	if e.Op != "index" {
 		c.asm.W(0x21, s.addr+offset)
-		return typ
+	} else {
+		c.scaled(e.Args[0], s.len, size, e)
+		c.asm.W(0x11, s.addr+offset)
+		c.asm.B(0x19)
 	}
-	i := e.Args[0]
-	if n, ok := c.constant(i); ok && (n < 0 || n >= s.len) {
-		fail(e.Line, "index %d out of range for %q", n, e.Name)
+	if e.Sub != nil {
+		c.asm.B(0xE5)
+		c.scaled(e.Sub, member.len, sizeOf(typ), e)
+		c.asm.B(0xD1, 0x19) // pop de; add hl,de
+	}
+	return typ
+}
+
+// scaled leaves index*size in HL after checking a constant index.
+func (c *compiler) scaled(i *parser.Expr, n, size int, e *parser.Expr) {
+	if v, ok := c.constant(i); ok && (v < 0 || v >= n) {
+		fail(e.Line, "index %d out of range for %q", v, e.Name)
 	}
 	if t := c.expr(i); t == "bool" || t == "i8" || t == "" {
 		fail(e.Line, "index must be an unsigned number")
@@ -632,13 +662,16 @@ func (c *compiler) address(e *parser.Expr) string {
 		c.asm.W(0x11, size)
 		c.asm.Abs(0xCD, "mul")
 	}
-	c.asm.W(0x11, s.addr+offset)
-	c.asm.B(0x19)
-	return typ
 }
 
 // structValue leaves the address of a struct of the wanted type in HL.
 func (c *compiler) structValue(e *parser.Expr, want string) {
+	if e.Op == "call" {
+		if typ := c.call(e); typ != want {
+			fail(e.Line, "cannot use %s as %s", typ, want)
+		}
+		return
+	}
 	if e.Op != "name" && e.Op != "index" {
 		fail(e.Line, "expected a %s", want)
 	}
@@ -954,6 +987,14 @@ func (c *compiler) call(e *parser.Expr) string {
 	}
 	c.fn.calls[e.Name] = true
 	a.Abs(0xCD, "fn_"+e.Name)
+	if r := f.result; r != nil {
+		// Copy out, so another call cannot overwrite this value.
+		tmp := c.alloc(&parser.Var{Name: e.Name, Type: s.typ, Line: e.Line})
+		a.W(0x21, r.addr)
+		a.W(0x11, tmp.addr)
+		c.copyBytes(r.rec.size)
+		a.W(0x21, tmp.addr)
+	}
 	return s.typ
 }
 

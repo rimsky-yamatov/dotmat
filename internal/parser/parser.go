@@ -46,6 +46,13 @@ func Parse(src string) (prog *Program, err error) {
 			for !p.accept("}") {
 				f := &Var{Line: p.peek().Line, Name: p.ident()}
 				p.expect(":")
+				if p.accept("[") {
+					if p.peek().Kind != lexer.Number || p.peek().Value == 0 {
+						p.fail("array length must be a positive number")
+					}
+					f.Len = p.next().Value
+					p.expect("]")
+				}
 				f.Type = p.anyType()
 				s.Fields = append(s.Fields, f)
 				p.accept(",")
@@ -226,7 +233,7 @@ func (p *parser) function(line int) *Func {
 		}
 	}
 	if p.accept(":") {
-		f.Ret = p.typeName()
+		f.Ret = p.anyType()
 	}
 	f.Body = p.block()
 	return f
@@ -356,6 +363,10 @@ func (p *parser) unary() *Expr {
 			e.Field = p.ident()
 			for p.accept(".") {
 				e.Field += "." + p.ident()
+			}
+			if p.accept("[") {
+				e.Sub = p.expr(0)
+				p.expect("]")
 			}
 		}
 	}

@@ -4,6 +4,7 @@ package parser
 type Expr struct {
 	Op    string // "num", "name", "pad", "index", "call", "neg", "!", or a binary operator
 	Field string // set for name.field and name[i].field
+	Sub   *Expr  // index into an array field
 	Name  string
 	Num   int
 	Args  []*Expr
