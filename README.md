@@ -28,6 +28,7 @@ dotmat check    # 型チェックのみ
 | `banks` | ROMバンク |
 | `map` | ROM内のマップ |
 | `save` | セーブ |
+| `tetris` | テトリス (Startで開始、左右で移動、Aで回転、下で高速落下) |
 
 ## 言語 (v0.1)
 

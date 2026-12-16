@@ -1,0 +1,360 @@
+// Tetris. Start: begin. Left/Right: move. A: rotate. Down: soft drop.
+tile block {
+  "33333333"
+  "31111123"
+  "31222223"
+  "31222223"
+  "31222223"
+  "31222223"
+  "32222223"
+  "33333333"
+}
+tile wall {
+  "22222223"
+  "22222223"
+  "22222223"
+  "33333333"
+  "22232222"
+  "22232222"
+  "22232222"
+  "33333333"
+}
+tile d0 {
+  "........"
+  ".333333."
+  ".33..33."
+  ".33..33."
+  ".33..33."
+  ".333333."
+  "........"
+  "........"
+}
+tile d1 {
+  "........"
+  "...33..."
+  ".3333..."
+  "...33..."
+  "...33..."
+  ".333333."
+  "........"
+  "........"
+}
+tile d2 {
+  "........"
+  ".333333."
+  ".....33."
+  ".333333."
+  ".33....."
+  ".333333."
+  "........"
+  "........"
+}
+tile d3 {
+  "........"
+  ".333333."
+  ".....33."
+  ".333333."
+  ".....33."
+  ".333333."
+  "........"
+  "........"
+}
+tile d4 {
+  "........"
+  ".33..33."
+  ".33..33."
+  ".333333."
+  ".....33."
+  ".....33."
+  "........"
+  "........"
+}
+tile d5 {
+  "........"
+  ".333333."
+  ".33....."
+  ".333333."
+  ".....33."
+  ".333333."
+  "........"
+  "........"
+}
+tile d6 {
+  "........"
+  ".333333."
+  ".33....."
+  ".333333."
+  ".33..33."
+  ".333333."
+  "........"
+  "........"
+}
+tile d7 {
+  "........"
+  ".333333."
+  ".....33."
+  ".....33."
+  ".....33."
+  ".....33."
+  "........"
+  "........"
+}
+tile d8 {
+  "........"
+  ".333333."
+  ".33..33."
+  ".333333."
+  ".33..33."
+  ".333333."
+  "........"
+  "........"
+}
+tile d9 {
+  "........"
+  ".333333."
+  ".33..33."
+  ".333333."
+  ".....33."
+  ".333333."
+  "........"
+  "........"
+}
+
+// 7 pieces x 4 rotations x 4 cells, each cell is y*4 + x in a 4x4 box.
+data shapes = [
+  4, 5, 6, 7, 2, 6, 10, 14, 11, 10, 9, 8, 13, 9, 5, 1,
+  5, 6, 9, 10, 5, 6, 9, 10, 5, 6, 9, 10, 5, 6, 9, 10,
+  4, 5, 6, 9, 1, 5, 9, 4, 6, 5, 4, 1, 9, 5, 1, 6,
+  5, 6, 8, 9, 5, 9, 0, 4, 5, 4, 2, 1, 5, 1, 10, 6,
+  4, 5, 9, 10, 1, 5, 4, 8, 6, 5, 1, 0, 9, 5, 6, 2,
+  4, 5, 6, 10, 1, 5, 9, 8, 6, 5, 4, 0, 9, 5, 1, 2,
+  4, 5, 6, 8, 1, 5, 9, 0, 6, 5, 4, 2, 9, 5, 1, 10,
+]
+
+var board: [180]u8 // 10 x 18
+var piece: u8
+var rot: u8
+var px: u8 // box position + 2, so it never goes below zero
+var py: u8
+var nextp: u8
+var lines: u16
+var over: bool
+var seed: u16 = 1
+
+fn random(): u8 {
+  seed ^= seed << 7
+  seed ^= seed >> 9
+  seed ^= seed << 8
+  return u8(seed % 7)
+}
+
+fn cell(i: u8): u8 {
+  return shapes[piece * 16 + rot * 4 + i]
+}
+
+fn fits(): bool {
+  var i: u8 = 0
+  while i < 4 {
+    var c: u8 = cell(i)
+    var x: u8 = px + c % 4 - 2
+    var y: u8 = py + c / 4
+    if x >= 10 || y >= 18 { return false }
+    if board[y * 10 + x] != 0 { return false }
+    i += 1
+  }
+  return true
+}
+
+fn paint(tile: u8) {
+  var i: u8 = 0
+  while i < 4 {
+    var c: u8 = cell(i)
+    set_bg(px + c % 4 - 1, py + c / 4, tile)
+    i += 1
+  }
+}
+
+fn show_number() {
+  var n: u16 = lines
+  var i: u8 = 0
+  while i < 3 {
+    set_bg(17 - i, 3, u8(n % 10) + 3)
+    n /= 10
+    i += 1
+  }
+}
+
+fn show_next() {
+  var y: u8 = 0
+  while y < 4 {
+    var x: u8 = 0
+    while x < 4 {
+      set_bg(14 + x, 7 + y, 0)
+      x += 1
+    }
+    y += 1
+  }
+  var i: u8 = 0
+  while i < 4 {
+    var c: u8 = shapes[nextp * 16 + i]
+    set_bg(14 + c % 4, 7 + c / 4, 1)
+    i += 1
+  }
+}
+
+fn spawn() {
+  piece = nextp
+  nextp = random()
+  rot = 0
+  px = 5
+  py = 0
+  show_next()
+  if fits() { paint(1) } else { over = true }
+}
+
+fn redraw() {
+  var y: u8 = 0
+  while y < 18 {
+    var x: u8 = 0
+    while x < 10 {
+      set_bg(x + 1, y, board[y * 10 + x])
+      x += 1
+    }
+    y += 1
+  }
+}
+
+fn full(y: u8): bool {
+  var x: u8 = 0
+  while x < 10 {
+    if board[y * 10 + x] == 0 { return false }
+    x += 1
+  }
+  return true
+}
+
+fn remove(row: u8) {
+  var i: u8 = row * 10 + 9
+  while i >= 10 {
+    board[i] = board[i - 10]
+    i -= 1
+  }
+  i = 0
+  while i < 10 {
+    board[i] = 0
+    i += 1
+  }
+}
+
+fn lock() {
+  var i: u8 = 0
+  while i < 4 {
+    var c: u8 = cell(i)
+    board[(py + c / 4) * 10 + px + c % 4 - 2] = 1
+    i += 1
+  }
+  noise()
+  var y: u8 = 0
+  var cleared: bool = false
+  while y < 18 {
+    if full(y) {
+      remove(y)
+      lines += 1
+      cleared = true
+    }
+    y += 1
+  }
+  if cleared {
+    tone(NOTE_C5)
+    redraw()
+    show_number()
+  }
+}
+
+// Moves to the new position if it is free.
+fn try_move(x: u8, y: u8, r: u8): bool {
+  var ox: u8 = px
+  var oy: u8 = py
+  var old: u8 = rot
+  paint(0)
+  px = x
+  py = y
+  rot = r
+  var ok: bool = fits()
+  if !ok {
+    px = ox
+    py = oy
+    rot = old
+  }
+  paint(1)
+  return ok
+}
+
+fn reset() {
+  var i: u8 = 0
+  while i < 180 {
+    board[i] = 0
+    i += 1
+  }
+  lines = 0
+  over = false
+  redraw()
+  show_number()
+  nextp = random()
+  spawn()
+}
+
+fn wait_start() {
+  while !pad.start {
+    wait_vblank()
+    seed += 1
+  }
+  if seed == 0 { seed = 1 }
+}
+
+fn main() {
+  load_tile(1, block)
+  load_tile(2, wall)
+  load_tile(3, d0) load_tile(4, d1) load_tile(5, d2) load_tile(6, d3) load_tile(7, d4)
+  load_tile(8, d5) load_tile(9, d6) load_tile(10, d7) load_tile(11, d8) load_tile(12, d9)
+  var y: u8 = 0
+  while y < 18 {
+    set_bg(0, y, 2)
+    set_bg(11, y, 2)
+    y += 1
+  }
+  show_number()
+  lcd_on()
+  wait_start()
+  reset()
+
+  var timer: u8 = 0
+  var held: bool = false
+  var repeat: u8 = 0
+  loop {
+    wait_vblank()
+    if over {
+      wait_start()
+      reset()
+    }
+    if pad.left || pad.right {
+      if repeat == 0 {
+        if pad.left { try_move(px - 1, py, rot) } else { try_move(px + 1, py, rot) }
+        repeat = 8
+      }
+      repeat -= 1
+    } else {
+      repeat = 0
+    }
+    if pad.a && !held { try_move(px, py, (rot + 1) % 4) }
+    held = pad.a
+    timer += 1
+    if timer >= 30 || pad.down && timer >= 2 {
+      timer = 0
+      if !try_move(px, py + 1, rot) {
+        lock()
+        spawn()
+      }
+    }
+  }
+}
