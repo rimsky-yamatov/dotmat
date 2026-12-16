@@ -6,6 +6,7 @@ package compiler
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -504,6 +505,24 @@ func (c *compiler) stmt(s *parser.Stmt) {
 				continue
 			}
 			op, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
+			returns := map[string]byte{"": 0xC9, "nz": 0xC0, "z": 0xC8, "nc": 0xD0, "c": 0xD8}
+			if code, ok := returns[strings.ToLower(strings.TrimSpace(rest))]; ok && strings.EqualFold(op, "ret") {
+				a.B(code)
+				continue
+			}
+			if target := strings.TrimSpace(rest); strings.EqualFold(op, "call") {
+				if slices.Contains(s.Asm, target+":") {
+					a.Abs(0xCD, prefix+target)
+					continue
+				}
+				f := c.lookup(target)
+				if f == nil || f.kind != "func" || len(f.fn.params) > 0 {
+					fail(s.Line, "call needs a local label or a function without parameters")
+				}
+				c.fn.calls[target] = true
+				a.Abs(0xCD, "fn_"+target)
+				continue
+			}
 			if op = strings.ToLower(op); op == "jr" || op == "jp" {
 				cond, target, ok := strings.Cut(strings.ReplaceAll(rest, " ", ""), ",")
 				if !ok {
