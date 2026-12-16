@@ -36,10 +36,11 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: Build example ROMs
         run: |
-          for f in examples/*.dmt; do
-            go run ./cmd/dotmat build -o "build/$(basename "$f" .dmt).gb" "$f"
+          go build -o "$RUNNER_TEMP/dotmat" ./cmd/dotmat
+          for d in examples/*/; do
+            (cd "$d" && "$RUNNER_TEMP/dotmat" build)
           done
       - uses: actions/upload-artifact@v4
         with:
           name: example-roms
-          path: build/*.gb
+          path: examples/*/build/*.gb

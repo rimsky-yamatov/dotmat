@@ -1,0 +1,34 @@
+// Press A to add a dot. The count survives a restart (cartridge save RAM).
+tile dot {
+  "..3333.." ".333333." "33333333" "33333333"
+  "33333333" "33333333" ".333333." "..3333.."
+}
+
+const MAGIC = 42 // marks save data as initialized
+var count: u8
+var held: bool
+
+fn show() {
+  var i: u8 = 0
+  while i < count {
+    set_bg(i % 20, i / 20, 1)
+    i += 1
+  }
+}
+
+fn main() {
+  if save_read(0) == MAGIC { count = save_read(1) }
+  load_tile(1, dot)
+  show()
+  lcd_on()
+  loop {
+    wait_vblank()
+    if pad.a && !held && count < 200 {
+      set_bg(count % 20, count / 20, 1)
+      count += 1
+      save_write(0, MAGIC)
+      save_write(1, count)
+    }
+    held = pad.a
+  }
+}

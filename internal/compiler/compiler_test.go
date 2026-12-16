@@ -8,7 +8,7 @@ import (
 )
 
 func TestExamples(t *testing.T) {
-	files, _ := filepath.Glob("../../examples/*.dmt")
+	files, _ := filepath.Glob("../../examples/*/src/main.dmt")
 	if len(files) == 0 {
 		t.Fatal("no examples found")
 	}
