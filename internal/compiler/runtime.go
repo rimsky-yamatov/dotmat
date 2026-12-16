@@ -115,6 +115,17 @@ func (c *compiler) runtime() {
 	a.Rel(0x20, "tile_copy")
 	a.B(0xC9)
 
+	// load_tile_far: like load_tile, with the source in the bank given in A.
+	a.Label("load_tile_far")
+	a.B(0x47) // ld b,a
+	a.W(0xFA, curBank)
+	a.B(0xF5, 0x78) // push af; ld a,b
+	a.W(0xEA, 0x2000)
+	a.Abs(0xCD, "load_tile")
+	a.B(0xF1)
+	a.W(0xEA, 0x2000)
+	a.B(0xC9)
+
 	// sprite(n, x, y, tile)
 	a.Label("sprite")
 	a.W(0xFA, arg0)

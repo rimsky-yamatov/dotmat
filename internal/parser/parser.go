@@ -58,6 +58,12 @@ func Parse(src string) (prog *Program, err error) {
 			if n.Kind != lexer.Number || n.Value < 1 || n.Value > 31 {
 				p.fail("bank must be a number from 1 to 31")
 			}
+			if p.accept("tile") {
+				t := p.tile(line)
+				t.Bank = n.Value
+				prog.Tiles = append(prog.Tiles, t)
+				break
+			}
 			p.expect("fn")
 			f := p.function(line)
 			f.Bank = n.Value

@@ -123,8 +123,15 @@ func Compile(title, src string) (image []byte, err error) {
 	checkRecursion(funcs)
 	c.runtime()
 	for _, t := range prog.Tiles {
-		c.asm.Label("tile_" + t.Name)
-		c.asm.B(t.Data[:]...)
+		out := c.asm
+		if t.Bank > 0 {
+			for len(banks) < t.Bank {
+				banks = append(banks, c.asm.Bank(rom.BankSize))
+			}
+			out = banks[t.Bank-1]
+		}
+		out.Label("tile_" + t.Name)
+		out.B(t.Data[:]...)
 	}
 	if err := c.asm.Link(); err != nil {
 		return nil, err
@@ -187,7 +194,7 @@ func (c *compiler) declare(prog *parser.Program) []*function {
 		add(v.Name, c.alloc(v), v.Line)
 	}
 	for _, t := range prog.Tiles {
-		add(t.Name, &symbol{kind: "tile"}, t.Line)
+		add(t.Name, &symbol{kind: "tile", value: t.Bank}, t.Line)
 	}
 	var funcs []*function
 	for _, d := range prog.Funcs {
@@ -901,6 +908,11 @@ func (c *compiler) builtin(e *parser.Expr) string {
 		}
 		numbers(e.Args[:1])
 		a.Abs(0x11, "tile_"+e.Args[1].Name)
+		if t.value > 0 {
+			a.B(0x3E, byte(t.value)) // ld a,bank
+			a.Abs(0xCD, "load_tile_far")
+			return ""
+		}
 	default:
 		numbers(e.Args)
 	}

@@ -49,6 +49,7 @@ type Const struct {
 type Tile struct {
 	Name string
 	Data [16]byte
+	Bank int
 	Line int
 }
 
