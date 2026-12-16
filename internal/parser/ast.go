@@ -28,6 +28,7 @@ type Var struct {
 	Type string // "u8", "u16" or "bool"
 	Len  int    // 0 for scalars
 	Init *Expr
+	List []*Expr // array initializer
 	Line int
 }
 
@@ -59,7 +60,17 @@ type Struct struct {
 	Line   int
 }
 
+// Data is a read-only table stored in ROM.
+type Data struct {
+	Name   string
+	Type   string
+	Values []*Expr
+	Bank   int
+	Line   int
+}
+
 type Program struct {
+	Data    []*Data
 	Structs []*Struct
 	Consts  []*Const
 	Vars    []*Var

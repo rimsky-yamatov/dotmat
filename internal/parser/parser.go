@@ -51,6 +51,8 @@ func Parse(src string) (prog *Program, err error) {
 				p.accept(",")
 			}
 			prog.Structs = append(prog.Structs, s)
+		case p.accept("data"):
+			prog.Data = append(prog.Data, p.data(line, 0))
 		case p.accept("tile"):
 			prog.Tiles = append(prog.Tiles, p.tile(line))
 		case p.accept("bank"):
@@ -62,6 +64,10 @@ func Parse(src string) (prog *Program, err error) {
 				t := p.tile(line)
 				t.Bank = n.Value
 				prog.Tiles = append(prog.Tiles, t)
+				break
+			}
+			if p.accept("data") {
+				prog.Data = append(prog.Data, p.data(line, n.Value))
 				break
 			}
 			p.expect("fn")
@@ -145,11 +151,39 @@ func (p *parser) varDecl(line int) *Var {
 	v.Type = p.anyType()
 	if p.accept("=") {
 		if v.Len > 0 {
-			p.fail("arrays cannot have an initializer")
+			v.List = p.list()
+		} else {
+			v.Init = p.expr(0)
 		}
-		v.Init = p.expr(0)
 	}
 	return v
+}
+
+func (p *parser) list() []*Expr {
+	p.expect("[")
+	var out []*Expr
+	for !p.accept("]") {
+		out = append(out, p.expr(0))
+		if !p.accept(",") {
+			p.expect("]")
+			break
+		}
+	}
+	return out
+}
+
+// data parses `name = [..]` or `name: u16 = [..]` after the "data" keyword.
+func (p *parser) data(line, bank int) *Data {
+	d := &Data{Name: p.ident(), Type: "u8", Bank: bank, Line: line}
+	if p.accept(":") {
+		d.Type = p.typeName()
+	}
+	p.expect("=")
+	d.Values = p.list()
+	if len(d.Values) == 0 {
+		p.fail("data cannot be empty")
+	}
+	return d
 }
 
 func (p *parser) tile(line int) *Tile {

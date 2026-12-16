@@ -126,6 +126,38 @@ func (c *compiler) runtime() {
 	a.W(0xEA, 0x2000)
 	a.B(0xC9)
 
+	// far_read: HL = the two bytes at HL in the bank given in A.
+	a.Label("far_read")
+	a.B(0x47)
+	a.W(0xFA, curBank)
+	a.B(0xF5, 0x78)
+	a.W(0xEA, 0x2000)
+	a.B(0x2A, 0x66, 0x6F, 0xF1)
+	a.W(0xEA, 0x2000)
+	a.B(0xC9)
+
+	// load_map: copy 20x18 tile numbers at DE (bank in A, 0 = fixed) to the background.
+	a.Label("load_map")
+	a.B(0x47)
+	a.W(0xFA, curBank)
+	a.B(0xF5, 0x78, 0xB7, 0x28, 0x03) // keep the current bank when A is 0
+	a.W(0xEA, 0x2000)
+	a.W(0x21, 0x9800)
+	a.B(0x06, 18) // rows
+	a.Label("map_row")
+	a.B(0x0E, 20) // columns
+	a.Label("map_col")
+	c.waitVRAM()
+	a.B(0x1A, 0x22, 0x13, 0x0D)
+	a.Rel(0x20, "map_col")
+	a.B(0xD5)
+	a.W(0x11, 12) // skip the off-screen part of the row
+	a.B(0x19, 0xD1, 0x05)
+	a.Rel(0x20, "map_row")
+	a.B(0xF1)
+	a.W(0xEA, 0x2000)
+	a.B(0xC9)
+
 	// sprite(n, x, y, tile)
 	a.Label("sprite")
 	a.W(0xFA, arg0)

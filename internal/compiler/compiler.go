@@ -29,6 +29,7 @@ type symbol struct {
 	value int
 	fn    *function
 	rec   *record
+	bank  int
 }
 
 type field struct {
@@ -49,9 +50,17 @@ type function struct {
 
 type loop struct{ start, end string }
 
+// blob is constant bytes placed in ROM after the code.
+type blob struct {
+	label string
+	bank  int
+	bytes []byte
+}
+
 type compiler struct {
 	asm     *sm83.Asm
 	records map[string]*record
+	blobs   []blob
 	globals map[string]*symbol
 	scopes  []map[string]*symbol
 	fn      *function
@@ -68,7 +77,7 @@ func fail(line int, format string, args ...any) {
 
 var builtins = map[string]int{
 	"lcd_on": 0, "lcd_off": 0, "wait_vblank": 0, "load_tile": 2,
-	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "tone": 1, "noise": 0, "sound_off": 0, "i8": 1, "u8": 1, "u16": 1,
+	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "load_map": 1, "tone": 1, "noise": 0, "sound_off": 0, "i8": 1, "u8": 1, "u16": 1,
 }
 
 var buttons = map[string]byte{
@@ -95,7 +104,9 @@ func Compile(title, src string) (image []byte, err error) {
 
 	c.boot()
 	for _, v := range prog.Vars {
-		if v.Init != nil {
+		if v.List != nil {
+			c.initArray(c.globals[v.Name], v)
+		} else if v.Init != nil {
 			s := c.globals[v.Name]
 			c.assignable(s.typ, c.expr(v.Init), v.Line)
 			c.store(s)
@@ -132,6 +143,17 @@ func Compile(title, src string) (image []byte, err error) {
 		}
 		out.Label("tile_" + t.Name)
 		out.B(t.Data[:]...)
+	}
+	for _, b := range c.blobs {
+		out := c.asm
+		if b.bank > 0 {
+			for len(banks) < b.bank {
+				banks = append(banks, c.asm.Bank(rom.BankSize))
+			}
+			out = banks[b.bank-1]
+		}
+		out.Label(b.label)
+		out.B(b.bytes...)
 	}
 	if err := c.asm.Link(); err != nil {
 		return nil, err
@@ -193,6 +215,10 @@ func (c *compiler) declare(prog *parser.Program) []*function {
 	for _, v := range prog.Vars {
 		add(v.Name, c.alloc(v), v.Line)
 	}
+	for _, d := range prog.Data {
+		add(d.Name, &symbol{kind: "data", typ: d.Type, len: len(d.Values), bank: d.Bank}, d.Line)
+		c.blobs = append(c.blobs, blob{"data_" + d.Name, d.Bank, c.encode(d.Type, d.Values, d.Line)})
+	}
 	for _, t := range prog.Tiles {
 		add(t.Name, &symbol{kind: "tile", value: t.Bank}, t.Line)
 	}
@@ -237,6 +263,46 @@ func (c *compiler) alloc(v *parser.Var) *symbol {
 		fail(v.Line, "out of RAM")
 	}
 	return s
+}
+
+// encode turns constant expressions into the bytes of a table.
+func (c *compiler) encode(typ string, values []*parser.Expr, line int) []byte {
+	var out []byte
+	for _, e := range values {
+		v, ok := c.constant(e)
+		from := untyped
+		switch {
+		case e.Op == "bool":
+			v, ok, from = e.Num, true, "bool"
+		case v < 0:
+			from = negative
+		case v > 0xFF:
+			from = "u16"
+		case v > 127:
+			from = byteLit
+		}
+		if !ok {
+			fail(line, "table values must be constant")
+		}
+		c.assignable(typ, from, line)
+		out = append(out, byte(v))
+		if typ == "u16" {
+			out = append(out, byte(v>>8))
+		}
+	}
+	return out
+}
+
+// initArray copies a constant initializer from bank 0 into RAM.
+func (c *compiler) initArray(s *symbol, v *parser.Var) {
+	if len(v.List) != s.len || s.rec != nil {
+		fail(v.Line, "%q needs exactly %d basic values", v.Name, s.len)
+	}
+	b := blob{"init_" + c.label(), 0, c.encode(s.typ, v.List, v.Line)}
+	c.blobs = append(c.blobs, b)
+	c.asm.Abs(0x21, b.label)
+	c.asm.W(0x11, s.addr)
+	c.copyBytes(len(b.bytes))
 }
 
 // constant evaluates an expression at compile time.
@@ -393,7 +459,9 @@ func (c *compiler) stmt(s *parser.Stmt) {
 	switch s.Op {
 	case "var":
 		v := c.alloc(s.Var)
-		if s.Var.Init != nil {
+		if s.Var.List != nil {
+			c.initArray(v, s.Var)
+		} else if s.Var.Init != nil {
 			c.assignable(v.typ, c.expr(s.Var.Init), s.Line)
 			c.store(v)
 		} else {
@@ -588,6 +656,34 @@ func (c *compiler) copyBytes(n int) {
 	a.Rel(0x20, label)
 }
 
+func (c *compiler) readData(s *symbol, e *parser.Expr) string {
+	if e.Op != "index" || e.Field != "" {
+		fail(e.Line, "data %q needs an index", e.Name)
+	}
+	i := e.Args[0]
+	if n, ok := c.constant(i); ok && (n < 0 || n >= s.len) {
+		fail(e.Line, "index %d out of range for %q", n, e.Name)
+	}
+	if t := c.expr(i); t == "bool" || t == "i8" || t == "" {
+		fail(e.Line, "index must be an unsigned number")
+	}
+	if s.typ == "u16" {
+		c.asm.B(0x29)
+	}
+	c.asm.Abs(0x11, "data_"+e.Name)
+	c.asm.B(0x19)
+	if s.bank == 0 {
+		c.load(s.typ)
+		return s.typ
+	}
+	c.asm.B(0x3E, byte(s.bank))
+	c.asm.Abs(0xCD, "far_read")
+	if s.typ != "u16" {
+		c.asm.B(0x26, 0x00)
+	}
+	return s.typ
+}
+
 // load replaces the address in HL with the value stored there.
 func (c *compiler) load(typ string) {
 	if typ == "u16" {
@@ -737,6 +833,9 @@ func (c *compiler) expr(e *parser.Expr) string {
 		a.B(0xCB, 0x47+bit*8, 0x28, 0x01, 0x2C) // bit n,a; jr z; inc l
 		return "bool"
 	case "name", "index":
+		if s := c.lookup(e.Name); s != nil && s.kind == "data" {
+			return c.readData(s, e)
+		}
 		typ := c.address(e)
 		if c.records[typ] != nil {
 			fail(e.Line, "a struct can only be assigned or passed to a function")
@@ -900,6 +999,15 @@ func (c *compiler) builtin(e *parser.Expr) string {
 		a.B(0xE5)
 		number(e.Args[1])
 		a.B(0xD1, 0x7D, 0x12)
+		return ""
+	case "load_map":
+		s := c.lookup(e.Args[0].Name)
+		if e.Args[0].Op != "name" || s == nil || s.kind != "data" || s.typ != "u8" || s.len != 360 {
+			fail(e.Line, "load_map needs u8 data with 20*18 = 360 values")
+		}
+		a.Abs(0x11, "data_"+e.Args[0].Name)
+		a.B(0x3E, byte(s.bank))
+		a.Abs(0xCD, "load_map")
 		return ""
 	case "load_tile":
 		t := c.lookup(e.Args[1].Name)
