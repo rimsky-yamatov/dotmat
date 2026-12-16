@@ -64,8 +64,8 @@ func Parse(src string) (prog *Program, err error) {
 			prog.Tiles = append(prog.Tiles, p.tile(line))
 		case p.accept("bank"):
 			n := p.next()
-			if n.Kind != lexer.Number || n.Value < 1 || n.Value > 31 {
-				p.fail("bank must be a number from 1 to 31")
+			if n.Kind != lexer.Number || n.Value < 1 || n.Value > 255 {
+				p.fail("bank must be a number from 1 to 255")
 			}
 			if p.accept("tile") {
 				t := p.tile(line)

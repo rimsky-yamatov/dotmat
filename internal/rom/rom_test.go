@@ -3,7 +3,7 @@ package rom
 import "testing"
 
 func TestBuild(t *testing.T) {
-	r, err := Build("test", []byte{0x76})
+	r, err := Build("test", false, []byte{0x76})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -17,7 +17,7 @@ func TestBuild(t *testing.T) {
 	if h != r[0x14D] {
 		t.Fatal("bad header checksum")
 	}
-	if _, err := Build("x", make([]byte, Size)); err == nil {
+	if _, err := Build("x", false, make([]byte, Size)); err == nil {
 		t.Fatal("expected size error")
 	}
 }

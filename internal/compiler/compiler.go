@@ -64,6 +64,7 @@ type compiler struct {
 	asm     *sm83.Asm
 	records map[string]*record
 	blobs   []blob
+	save    bool // the program uses cartridge RAM
 	globals map[string]*symbol
 	scopes  []map[string]*symbol
 	fn      *function
@@ -80,7 +81,7 @@ func fail(line int, format string, args ...any) {
 
 var builtins = map[string]int{
 	"lcd_on": 0, "lcd_off": 0, "wait_vblank": 0, "load_tile": 2,
-	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "load_map": 1, "tone": 1, "noise": 0, "sound_off": 0, "i8": 1, "u8": 1, "u16": 1,
+	"set_bg": 3, "sprite": 4, "peek": 1, "poke": 2, "save_read": 1, "save_write": 2, "load_map": 1, "tone": 1, "noise": 0, "sound_off": 0, "i8": 1, "u8": 1, "u16": 1,
 }
 
 var buttons = map[string]byte{
@@ -168,7 +169,7 @@ func Compile(title, src string) (image []byte, err error) {
 		}
 		code = append(code, b.Code)
 	}
-	return rom.Build(title, c.asm.Code, code...)
+	return rom.Build(title, c.save, c.asm.Code, code...)
 }
 
 func (c *compiler) declare(prog *parser.Program) []*function {
@@ -1059,6 +1060,19 @@ func (c *compiler) builtin(e *parser.Expr) string {
 		a.B(0xE5)
 		number(e.Args[1])
 		a.B(0xD1, 0x7D, 0x12)
+		return ""
+	case "save_read":
+		c.save = true
+		number(e.Args[0])
+		a.Abs(0xCD, "save_read")
+		return "u8"
+	case "save_write":
+		c.save = true
+		number(e.Args[0])
+		a.B(0xE5)
+		number(e.Args[1])
+		a.B(0xD1)
+		a.Abs(0xCD, "save_write")
 		return ""
 	case "load_map":
 		s := c.lookup(e.Args[0].Name)

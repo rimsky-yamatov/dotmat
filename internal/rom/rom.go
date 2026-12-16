@@ -21,12 +21,12 @@ var logo = []byte{
 
 const (
 	BankSize = 0x4000
-	MaxBank  = 31 // the most MBC1 reaches without extra mode switching
+	MaxBank  = 255 // MBC5 banks reachable with a one-byte bank number
 )
 
 // Build places code at Start and fills in the header and checksums.
-// With banks, banks[i] goes to ROM bank i+1 and the cartridge uses MBC1.
-func Build(title string, code []byte, banks ...[]byte) ([]byte, error) {
+// With banks, banks[i] goes to ROM bank i+1. Banks or save RAM select MBC5.
+func Build(title string, save bool, code []byte, banks ...[]byte) ([]byte, error) {
 	size, limit := Size, Size-Start
 	if len(banks) > 0 {
 		limit = BankSize - Start
@@ -48,11 +48,14 @@ func Build(title string, code []byte, banks ...[]byte) ([]byte, error) {
 		t = t[:15]
 	}
 	copy(r[0x134:], t)
-	if len(banks) > 0 {
-		r[0x147] = 0x01 // MBC1
-		for n := Size; n < size; n *= 2 {
-			r[0x148]++
-		}
+	switch {
+	case save:
+		r[0x147], r[0x149] = 0x1B, 0x02 // MBC5 + 8 KiB battery-backed RAM
+	case len(banks) > 0:
+		r[0x147] = 0x19 // MBC5
+	}
+	for n := Size; n < size; n *= 2 {
+		r[0x148]++
 	}
 	r[0x14A] = 1 // sold outside Japan
 	copy(r[Start:], code)

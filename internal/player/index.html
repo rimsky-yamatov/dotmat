@@ -64,6 +64,32 @@ button{font-size:18px;padding:14px 18px;margin:4px;user-select:none}
     playAt += buffer.duration;
   };
 
+  // Keep cartridge RAM (save data) in localStorage, one slot per title.
+  const key = 'dotmat-save:' + String.fromCharCode(...rom.slice(0x134, 0x143)).replace(/\0/g, '');
+  const withRam = use => {
+    const file = m._ext_ram_file_data_new(e);
+    const data = new Uint8Array(m.HEAP8.buffer, m._get_file_data_ptr(file), m._get_file_data_size(file));
+    use(file, data);
+    m._file_data_delete(file);
+  };
+  if (rom[0x149]) {
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved) withRam((file, data) => {
+        data.set(Uint8Array.from(atob(saved), c => c.charCodeAt(0)));
+        m._emulator_read_ext_ram(e, file);
+      });
+    } catch (err) { console.warn('save data not loaded', err); }
+    setInterval(() => {
+      if (!m._emulator_was_ext_ram_updated(e)) return;
+      withRam((file, data) => {
+        m._emulator_write_ext_ram(e, file);
+        try { localStorage.setItem(key, btoa(String.fromCharCode(...data))); }
+        catch (err) { console.warn('save data not stored', err); }
+      });
+    }, 1000);
+  }
+
   let last;
   const frame = now => {
     const seconds = Math.min((now - (last ?? now)) / 1000, 0.05);
