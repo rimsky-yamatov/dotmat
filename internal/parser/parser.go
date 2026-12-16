@@ -46,7 +46,7 @@ func Parse(src string) (prog *Program, err error) {
 			for !p.accept("}") {
 				f := &Var{Line: p.peek().Line, Name: p.ident()}
 				p.expect(":")
-				f.Type = p.typeName()
+				f.Type = p.anyType()
 				s.Fields = append(s.Fields, f)
 				p.accept(",")
 			}
@@ -117,6 +117,15 @@ func (p *parser) typeName() string {
 	return ""
 }
 
+// anyType accepts a basic type or a struct name, which the compiler checks.
+func (p *parser) anyType() string {
+	switch p.peek().Text {
+	case "u8", "i8", "u16", "bool":
+		return p.typeName()
+	}
+	return p.ident()
+}
+
 func (p *parser) varDecl(line int) *Var {
 	v := &Var{Name: p.ident(), Line: line}
 	p.expect(":")
@@ -127,12 +136,7 @@ func (p *parser) varDecl(line int) *Var {
 		v.Len = p.next().Value
 		p.expect("]")
 	}
-	switch p.peek().Text {
-	case "u8", "i8", "u16", "bool":
-		v.Type = p.typeName()
-	default:
-		v.Type = p.ident() // a struct name, checked by the compiler
-	}
+	v.Type = p.anyType()
 	if p.accept("=") {
 		if v.Len > 0 {
 			p.fail("arrays cannot have an initializer")
@@ -174,7 +178,7 @@ func (p *parser) function(line int) *Func {
 	for !p.accept(")") {
 		v := &Var{Line: p.peek().Line, Name: p.ident()}
 		p.expect(":")
-		v.Type = p.typeName()
+		v.Type = p.anyType()
 		f.Params = append(f.Params, v)
 		if !p.accept(",") {
 			p.expect(")")
@@ -310,6 +314,9 @@ func (p *parser) unary() *Expr {
 		}
 		if e.Op != "call" && p.accept(".") {
 			e.Field = p.ident()
+			for p.accept(".") {
+				e.Field += "." + p.ident()
+			}
 		}
 	}
 	return e

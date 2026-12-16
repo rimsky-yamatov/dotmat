@@ -164,7 +164,19 @@ func (c *compiler) declare(prog *parser.Program) []*function {
 				fail(f.Line, "duplicate field %q", f.Name)
 			}
 			r.fields[f.Name] = field{f.Type, r.size}
-			r.size += sizeOf(f.Type)
+			switch f.Type {
+			case "u8", "i8", "u16", "bool":
+				r.size += sizeOf(f.Type)
+			default:
+				inner := c.records[f.Type] // must be declared earlier
+				if inner == nil {
+					fail(f.Line, "unknown type %q", f.Type)
+				}
+				for name, x := range inner.fields {
+					r.fields[f.Name+"."+name] = field{x.typ, r.size + x.offset}
+				}
+				r.size += inner.size
+			}
 		}
 		if r.size == 0 {
 			fail(s.Line, "struct %q is empty", s.Name)
@@ -480,11 +492,14 @@ func (c *compiler) address(e *parser.Expr) string {
 	}
 	typ, size, offset := s.typ, sizeOf(s.typ), 0
 	if s.rec != nil {
-		f, ok := s.rec.fields[e.Field]
-		if !ok {
-			fail(e.Line, "%q needs a field of struct %s", e.Name, s.typ)
+		size = s.rec.size
+		if e.Field != "" {
+			f, ok := s.rec.fields[e.Field]
+			if !ok {
+				fail(e.Line, "struct %s has no field %q", s.typ, e.Field)
+			}
+			typ, offset = f.typ, f.offset
 		}
-		typ, size, offset = f.typ, s.rec.size, f.offset
 	} else if e.Field != "" {
 		fail(e.Line, "%q has no fields", e.Name)
 	}
@@ -512,6 +527,25 @@ func (c *compiler) address(e *parser.Expr) string {
 	return typ
 }
 
+// structValue leaves the address of a struct of the wanted type in HL.
+func (c *compiler) structValue(e *parser.Expr, want string) {
+	if e.Op != "name" && e.Op != "index" {
+		fail(e.Line, "expected a %s", want)
+	}
+	if typ := c.address(e); typ != want {
+		fail(e.Line, "cannot use %s as %s", typ, want)
+	}
+}
+
+// copyBytes copies n bytes from HL to DE.
+func (c *compiler) copyBytes(n int) {
+	a, label := c.asm, c.label()
+	a.W(0x01, n)
+	a.Label(label)
+	a.B(0x2A, 0x12, 0x13, 0x0B, 0x78, 0xB1) // ld a,(hl+); ld (de),a; inc de; dec bc
+	a.Rel(0x20, label)
+}
+
 // load replaces the address in HL with the value stored there.
 func (c *compiler) load(typ string) {
 	if typ == "u16" {
@@ -525,6 +559,15 @@ func (c *compiler) assign(s *parser.Stmt) {
 	a := c.asm
 	typ := c.address(s.Target)
 	a.B(0xE5) // keep the address
+	if r := c.records[typ]; r != nil {
+		if s.Assign != "=" {
+			fail(s.Line, "cannot use %s on a struct", s.Assign)
+		}
+		c.structValue(s.Value, typ)
+		a.B(0xD1) // pop de
+		c.copyBytes(r.size)
+		return
+	}
 	if s.Assign == "=" {
 		c.assignable(typ, c.expr(s.Value), s.Line)
 	} else {
@@ -653,6 +696,9 @@ func (c *compiler) expr(e *parser.Expr) string {
 		return "bool"
 	case "name", "index":
 		typ := c.address(e)
+		if c.records[typ] != nil {
+			fail(e.Line, "a struct can only be assigned or passed to a function")
+		}
 		c.load(typ)
 		return typ
 	case "call":
@@ -749,12 +795,21 @@ func (c *compiler) call(e *parser.Expr) string {
 	}
 	// Push everything first so nested calls cannot overwrite parameters.
 	for i, arg := range e.Args {
-		c.assignable(f.params[i].typ, c.expr(arg), e.Line)
+		if p := f.params[i]; p.rec != nil {
+			c.structValue(arg, p.typ)
+		} else {
+			c.assignable(p.typ, c.expr(arg), e.Line)
+		}
 		a.B(0xE5)
 	}
 	for i := len(e.Args) - 1; i >= 0; i-- {
 		a.B(0xE1)
-		c.store(f.params[i])
+		if p := f.params[i]; p.rec != nil {
+			a.W(0x11, p.addr)
+			c.copyBytes(p.rec.size)
+		} else {
+			c.store(p)
+		}
 	}
 	c.fn.calls[e.Name] = true
 	a.Abs(0xCD, "fn_"+e.Name)
